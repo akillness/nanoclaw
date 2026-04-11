@@ -149,11 +149,20 @@ function buildVolumeMounts(
   // Sync skills from container/skills/ into each group's .claude/skills/
   const skillsSrc = path.join(process.cwd(), 'container', 'skills');
   const skillsDst = path.join(groupSessionsDir, 'skills');
+  fs.mkdirSync(skillsDst, { recursive: true });
   if (fs.existsSync(skillsSrc)) {
     for (const skillDir of fs.readdirSync(skillsSrc)) {
       const srcDir = path.join(skillsSrc, skillDir);
       if (!fs.statSync(srcDir).isDirectory()) continue;
       const dstDir = path.join(skillsDst, skillDir);
+      try {
+        const dstStat = fs.lstatSync(dstDir);
+        if (dstStat.isSymbolicLink()) {
+          fs.unlinkSync(dstDir);
+        }
+      } catch {
+        // Destination does not exist yet.
+      }
       fs.cpSync(srcDir, dstDir, { recursive: true });
     }
   }
