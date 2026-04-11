@@ -9,17 +9,23 @@ import {
   writeTasksSnapshot,
 } from './container-runner.js';
 import {
+  deleteSession,
   getAllTasks,
   getDueTasks,
+  getRouterState,
   getTaskById,
   logTaskRun,
+  setSession,
   updateTask,
   updateTaskAfterRun,
 } from './db.js';
 import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
+import { getGroupSessionKey, shouldReuseSession } from './session-routing.js';
 import { RegisteredGroup, ScheduledTask } from './types.js';
+
+const inFlightTaskIds = new Set<string>();
 
 /**
  * Compute the next run time for a recurring task, anchored to the
@@ -62,6 +68,35 @@ export function computeNextRun(task: ScheduledTask): string | null {
   return null;
 }
 
+export function normalizeRecurringTaskSchedules(): {
+  normalized: number;
+  pausedLegacyOnce: number;
+} {
+  const now = Date.now();
+  let pausedLegacyOnce = 0;
+
+  for (const task of getAllTasks()) {
+    if (task.status !== 'active' || !task.next_run) continue;
+
+    const nextRunTime = new Date(task.next_run).getTime();
+    if (!Number.isFinite(nextRunTime) || nextRunTime > now) continue;
+
+    if (task.schedule_type === 'once') {
+      if (now - nextRunTime > 6 * 60 * 60 * 1000) {
+        updateTask(task.id, { status: 'paused' });
+        pausedLegacyOnce += 1;
+      }
+    }
+  }
+
+  // Intentionally do NOT advance overdue recurring tasks here.
+  // If we rewrite cron/interval next_run before the main loop claims them,
+  // they silently skip execution after downtime or scheduler lag.
+  // The scheduler loop should enqueue the due run first, then reserve the
+  // following slot once the task is claimed.
+  return { normalized: 0, pausedLegacyOnce };
+}
+
 export interface SchedulerDependencies {
   registeredGroups: () => Record<string, RegisteredGroup>;
   getSessions: () => Record<string, string>;
@@ -73,6 +108,37 @@ export interface SchedulerDependencies {
     groupFolder: string,
   ) => void;
   sendMessage: (jid: string, text: string) => Promise<void>;
+}
+
+function getTaskQueueKey(groupFolder: string): string {
+  return `__task__:${groupFolder}`;
+}
+
+function refreshTasksSnapshots(deps: SchedulerDependencies): void {
+  const tasks = getAllTasks();
+  const groups = Object.values(deps.registeredGroups());
+
+  for (const group of groups) {
+    const isMain = group.isMain === true;
+    writeTasksSnapshot(
+      group.folder,
+      isMain,
+      tasks.map((t) => ({
+        id: t.id,
+        groupFolder: t.group_folder,
+        prompt: t.prompt,
+        schedule_type: t.schedule_type,
+        schedule_value: t.schedule_value,
+        status: t.status,
+        next_run: t.next_run,
+      })),
+    );
+  }
+}
+
+function isClaudeMissingSessionText(text: string | undefined): boolean {
+  if (!text) return false;
+  return text.toLowerCase().includes('no conversation found with session id');
 }
 
 async function runTask(
@@ -149,10 +215,24 @@ async function runTask(
   let result: string | null = null;
   let error: string | null = null;
 
-  // For group context mode, use the group's current session
+  // For group context mode, use the group's current session, including any
+  // active Claude auth slot for sticky-failover groups like nanoclaw_pd.
   const sessions = deps.getSessions();
+  const sessionKey =
+    task.context_mode === 'group'
+      ? getGroupSessionKey(
+          group,
+          group.containerConfig?.provider === 'codex' ? 'codex' : 'claude',
+          getRouterState,
+        )
+      : undefined;
+  const provider =
+    group.containerConfig?.provider === 'codex' ? 'codex' : 'claude';
+  const reuseSession =
+    task.context_mode === 'group' ? shouldReuseSession(group, provider) : false;
   const sessionId =
-    task.context_mode === 'group' ? sessions[task.group_folder] : undefined;
+    sessionKey && reuseSession ? sessions[sessionKey] : undefined;
+  const taskQueueKey = getTaskQueueKey(task.group_folder);
 
   // After the task produces a result, close the container promptly.
   // Tasks are single-turn — no need to wait IDLE_TIMEOUT (30 min) for the
@@ -164,42 +244,67 @@ async function runTask(
     if (closeTimer) return; // already scheduled
     closeTimer = setTimeout(() => {
       logger.debug({ taskId: task.id }, 'Closing task container after result');
-      deps.queue.closeStdin(task.chat_jid);
+      deps.queue.closeStdin(taskQueueKey);
     }, TASK_CLOSE_DELAY_MS);
   };
 
   try {
-    const output = await runContainerAgent(
-      group,
-      {
-        prompt: task.prompt,
-        sessionId,
-        groupFolder: task.group_folder,
-        chatJid: task.chat_jid,
-        isMain,
-        isScheduledTask: true,
-        assistantName: ASSISTANT_NAME,
-      },
-      (proc, containerName) =>
-        deps.onProcess(task.chat_jid, proc, containerName, task.group_folder),
-      async (streamedOutput: ContainerOutput) => {
-        if (streamedOutput.result) {
-          result = streamedOutput.result;
-          // Forward result to user (sendMessage handles formatting)
-          await deps.sendMessage(task.chat_jid, streamedOutput.result);
-          scheduleClose();
-        }
-        if (streamedOutput.status === 'success') {
-          deps.queue.notifyIdle(task.chat_jid);
-          scheduleClose(); // Close promptly even when result is null (e.g. IPC-only tasks)
-        }
-        if (streamedOutput.status === 'error') {
-          error = streamedOutput.error || 'Unknown error';
-        }
-      },
-    );
+    const executeAttempt = async (currentSessionId?: string) =>
+      runContainerAgent(
+        group,
+        {
+          prompt: task.prompt,
+          sessionId: currentSessionId,
+          groupFolder: task.group_folder,
+          chatJid: task.chat_jid,
+          isMain,
+          isScheduledTask: true,
+          assistantName: ASSISTANT_NAME,
+        },
+        (proc, containerName) =>
+          deps.onProcess(taskQueueKey, proc, containerName, task.group_folder),
+        async (streamedOutput: ContainerOutput) => {
+          if (streamedOutput.result) {
+            result = streamedOutput.result;
+            // Forward result to user (sendMessage handles formatting)
+            await deps.sendMessage(task.chat_jid, streamedOutput.result);
+            scheduleClose();
+          }
+          if (streamedOutput.status === 'success') {
+            deps.queue.notifyIdle(taskQueueKey);
+            scheduleClose(); // Close promptly even when result is null (e.g. IPC-only tasks)
+          }
+          if (streamedOutput.status === 'error') {
+            error = streamedOutput.error || 'Unknown error';
+          }
+        },
+      );
+
+    let output = await executeAttempt(sessionId);
+
+    if (
+      sessionId &&
+      provider === 'claude' &&
+      output.status === 'error' &&
+      isClaudeMissingSessionText(output.error)
+    ) {
+      logger.warn(
+        { taskId: task.id, sessionKey },
+        'Scheduled task hit invalid Claude session, resetting and retrying fresh thread',
+      );
+      if (sessionKey) {
+        delete sessions[sessionKey];
+        deleteSession(sessionKey);
+      }
+      output = await executeAttempt(undefined);
+    }
 
     if (closeTimer) clearTimeout(closeTimer);
+
+    if (output.newSessionId && sessionKey && reuseSession) {
+      sessions[sessionKey] = output.newSessionId;
+      setSession(sessionKey, output.newSessionId);
+    }
 
     if (output.status === 'error') {
       error = output.error || 'Unknown error';
@@ -236,6 +341,7 @@ async function runTask(
       ? result.slice(0, 200)
       : 'Completed';
   updateTaskAfterRun(task.id, nextRun, resultSummary);
+  refreshTasksSnapshots(deps);
 }
 
 let schedulerRunning = false;
@@ -247,10 +353,29 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
   }
   schedulerRunning = true;
   logger.info('Scheduler loop started');
+  const normalization = normalizeRecurringTaskSchedules();
+  refreshTasksSnapshots(deps);
+  if (normalization.normalized > 0 || normalization.pausedLegacyOnce > 0) {
+    logger.info(normalization, 'Normalized scheduled task state on startup');
+  }
 
   const loop = async () => {
     try {
-      const dueTasks = getDueTasks();
+      const loopNormalization = normalizeRecurringTaskSchedules();
+      if (
+        loopNormalization.normalized > 0 ||
+        loopNormalization.pausedLegacyOnce > 0
+      ) {
+        refreshTasksSnapshots(deps);
+        logger.info(
+          loopNormalization,
+          'Normalized scheduled task state in scheduler loop',
+        );
+      }
+
+      const dueTasks = getDueTasks().filter(
+        (task) => !inFlightTaskIds.has(task.id),
+      );
       if (dueTasks.length > 0) {
         logger.info({ count: dueTasks.length }, 'Found due tasks');
       }
@@ -262,8 +387,27 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
           continue;
         }
 
-        deps.queue.enqueueTask(currentTask.chat_jid, currentTask.id, () =>
-          runTask(currentTask, deps),
+        inFlightTaskIds.add(currentTask.id);
+
+        if (currentTask.schedule_type !== 'once' && currentTask.next_run) {
+          const reservedNextRun = computeNextRun(currentTask);
+          if (reservedNextRun && reservedNextRun !== currentTask.next_run) {
+            updateTask(currentTask.id, { next_run: reservedNextRun });
+            currentTask.next_run = reservedNextRun;
+            refreshTasksSnapshots(deps);
+          }
+        }
+
+        deps.queue.enqueueTaskOnQueue(
+          getTaskQueueKey(currentTask.group_folder),
+          currentTask.id,
+          async () => {
+            try {
+              await runTask(currentTask, deps);
+            } finally {
+              inFlightTaskIds.delete(currentTask.id);
+            }
+          },
         );
       }
     } catch (err) {
