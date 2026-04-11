@@ -191,9 +191,9 @@ describe('task scheduler', () => {
 
     expect(queue.enqueueTaskOnQueue).toHaveBeenCalledTimes(1);
     expect(queue.enqueueTaskOnQueue.mock.calls[0][1]).toBe('overdue-cron');
-    expect(new Date(getTaskById('overdue-cron')!.next_run!).getTime()).toBeGreaterThan(
-      Date.now(),
-    );
+    expect(
+      new Date(getTaskById('overdue-cron')!.next_run!).getTime(),
+    ).toBeGreaterThan(Date.now());
   });
 
   it('does not repeatedly enqueue a recurring task while it is already in flight', async () => {
