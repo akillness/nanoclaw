@@ -7,7 +7,6 @@ import {
   IDLE_TIMEOUT,
   POLL_INTERVAL,
   TIMEZONE,
-  TRIGGER_PATTERN,
 } from './config.js';
 import { startCredentialProxy } from './credential-proxy.js';
 import './channels/index.js';
@@ -27,6 +26,7 @@ import {
   PROXY_BIND_HOST,
 } from './container-runtime.js';
 import {
+  deleteSession,
   getAllChats,
   getAllRegisteredGroups,
   getAllSessions,
@@ -52,6 +52,14 @@ import {
   stopRemoteControl,
 } from './remote-control.js';
 import {
+  getActiveClaudeAuthSlot,
+  getClaudeAuthSlots,
+  getClaudeAuthStrategy,
+  getClaudeSessionKey,
+  getClaudeSlotRouterKey,
+  shouldReuseSession,
+} from './session-routing.js';
+import {
   isSenderAllowed,
   isTriggerAllowed,
   loadSenderAllowlist,
@@ -60,6 +68,10 @@ import {
 import { startSchedulerLoop } from './task-scheduler.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
+import {
+  extractMeetingMinutesCommandInput,
+  generateMeetingMinutesArtifact,
+} from './meeting-minutes.js';
 
 // Re-export for backwards compatibility during refactor
 export { escapeXml, formatMessages } from './router.js';
@@ -69,9 +81,207 @@ let sessions: Record<string, string> = {};
 let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
 let messageLoopRunning = false;
+const PROGRESS_STATUS_KEY = 'agent-progress';
 
 const channels: Channel[] = [];
 const queue = new GroupQueue();
+const DISCORD_GROUP_ALIASES: Record<string, string[]> = {
+  nanoclaw_pd: [
+    '@nanoclaw_pd',
+    'nanoclaw_pd',
+    '@pd',
+    'pd',
+    '@pm',
+    'pm',
+    '@피디',
+    '피디',
+    '@피디가재',
+    '피디가재',
+  ],
+  nanoclaw_ai: [
+    '@nanoclaw_ai',
+    'nanoclaw_ai',
+    '@ai',
+    'ai',
+    '@에이아이',
+    '에이아이',
+    '@AI가재',
+    'AI가재',
+  ],
+  nanoclaw_news: [
+    '@nanoclaw_news',
+    'nanoclaw_news',
+    '@news',
+    'news',
+    '@뉴스',
+    '뉴스',
+    '@뉴스가재',
+    '뉴스가재',
+  ],
+  nanoclaw_engine: [
+    '@nanoclaw_engine',
+    'nanoclaw_engine',
+    '@engine',
+    'engine',
+    '@엔진',
+    '엔진',
+    '@엔진가재',
+    '엔진가재',
+  ],
+};
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getJidRoot(jid: string): string {
+  const separatorIndex = jid.indexOf('::');
+  return separatorIndex >= 0 ? jid.slice(0, separatorIndex) : jid;
+}
+
+function stripAddressPrefix(text: string, token: string): string {
+  return text
+    .replace(
+      new RegExp(`^\\s*${escapeRegex(token)}(?=\\s|$|[,:-])\\s*`, 'i'),
+      '',
+    )
+    .trimStart();
+}
+
+function extractMeetingMinutesRequest(
+  group: RegisteredGroup,
+  messages: NewMessage[],
+): string | null {
+  const contents = messages.map((message) =>
+    stripAddressPrefix(message.content, group.trigger),
+  );
+  return extractMeetingMinutesCommandInput(contents);
+}
+
+function resolveRelayTargetFromText(
+  sourceJid: string,
+  text: string,
+  sourceGroup?: string,
+): { targetJid: string; text: string } | null {
+  const sourceRoot = getJidRoot(sourceJid);
+  const candidates = Object.entries(registeredGroups)
+    .filter(([jid, group]) => getJidRoot(jid) === sourceRoot)
+    .filter(([, group]) => group.folder !== sourceGroup);
+
+  for (const [targetJid, group] of candidates) {
+    const aliases = DISCORD_GROUP_ALIASES[group.folder] || [group.trigger];
+    for (const alias of aliases) {
+      if (
+        !text
+          .trimStart()
+          .match(new RegExp(`^${escapeRegex(alias)}(?=\\s|$|[,:-])`, 'i'))
+      ) {
+        continue;
+      }
+      const stripped = stripAddressPrefix(text, alias);
+      return {
+        targetJid,
+        text: stripped || text,
+      };
+    }
+  }
+
+  return null;
+}
+
+function getGroupTriggerPattern(group: RegisteredGroup): RegExp {
+  return new RegExp(`^${escapeRegex(group.trigger)}\\b`, 'i');
+}
+
+function setActiveClaudeAuthSlot(group: RegisteredGroup, slot: string): void {
+  setRouterState(getClaudeSlotRouterKey(group.folder), slot);
+}
+
+function getNextClaudeAuthSlot(
+  group: RegisteredGroup,
+  currentSlot: string | undefined,
+  attemptedSlots: Set<string>,
+): string | undefined {
+  const slots = getClaudeAuthSlots(group);
+  if (slots.length < 2 || getClaudeAuthStrategy(group) !== 'sticky-failover') {
+    return undefined;
+  }
+
+  const currentIndex =
+    currentSlot != null ? Math.max(slots.indexOf(currentSlot), 0) : 0;
+  for (let i = 1; i <= slots.length; i += 1) {
+    const candidate = slots[(currentIndex + i) % slots.length];
+    if (!attemptedSlots.has(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function isClaudeFailoverText(text: string | undefined): boolean {
+  if (!text) return false;
+  const normalized = text.toLowerCase();
+  return (
+    normalized.includes("you've hit your limit") ||
+    normalized.includes('rate limit') ||
+    normalized.includes('429') ||
+    normalized.includes('invalid api key') ||
+    normalized.includes('authentication_error') ||
+    normalized.includes('unauthorized') ||
+    normalized.includes('forbidden') ||
+    normalized.includes('oauth')
+  );
+}
+
+function shouldFailoverClaudeOutput(output: ContainerOutput): boolean {
+  return (
+    isClaudeFailoverText(output.error) ||
+    isClaudeFailoverText(
+      typeof output.result === 'string' ? output.result : undefined,
+    )
+  );
+}
+
+function isClaudeMissingSessionText(text: string | undefined): boolean {
+  if (!text) return false;
+  const normalized = text.toLowerCase();
+  return normalized.includes('no conversation found with session id');
+}
+
+function isCodexContextOverflowText(text: string | undefined): boolean {
+  if (!text) return false;
+  const normalized = text.toLowerCase();
+  return (
+    normalized.includes('context window exceeded') ||
+    normalized.includes("ran out of room in the model's context window") ||
+    normalized.includes('start a new thread')
+  );
+}
+
+function getFallbackGroup(group: RegisteredGroup): RegisteredGroup | undefined {
+  const config = group.containerConfig;
+  const fallbackProvider = config?.fallbackProvider;
+  if (!fallbackProvider) return undefined;
+
+  const primaryProvider = config?.provider === 'codex' ? 'codex' : 'claude';
+  const fallbackModel = config?.fallbackModel?.trim();
+  if (!fallbackModel && fallbackProvider === primaryProvider) {
+    return undefined;
+  }
+
+  return {
+    ...group,
+    containerConfig: {
+      ...config,
+      provider: fallbackProvider,
+      model: fallbackModel || config?.model,
+      fallbackProvider: undefined,
+      fallbackModel: undefined,
+      claudeAuthSlots:
+        fallbackProvider === 'claude' ? config?.claudeAuthSlots : undefined,
+      claudeAuthStrategy:
+        fallbackProvider === 'claude' ? config?.claudeAuthStrategy : undefined,
+    },
+  };
+}
 
 function loadState(): void {
   lastTimestamp = getRouterState('last_timestamp') || '';
@@ -117,6 +327,8 @@ function registerGroup(jid: string, group: RegisteredGroup): void {
     { jid, name: group.name, folder: group.folder },
     'Group registered',
   );
+
+  refreshGroupSnapshots();
 }
 
 /**
@@ -137,6 +349,20 @@ export function getAvailableGroups(): import('./container-runner.js').AvailableG
     }));
 }
 
+function refreshGroupSnapshots(): void {
+  const availableGroups = getAvailableGroups();
+  const registeredJids = new Set(Object.keys(registeredGroups));
+
+  for (const group of Object.values(registeredGroups)) {
+    writeGroupsSnapshot(
+      group.folder,
+      group.isMain === true,
+      availableGroups,
+      registeredJids,
+    );
+  }
+}
+
 /** @internal - exported for testing */
 export function _setRegisteredGroups(
   groups: Record<string, RegisteredGroup>,
@@ -151,6 +377,7 @@ export function _setRegisteredGroups(
 async function processGroupMessages(chatJid: string): Promise<boolean> {
   const group = registeredGroups[chatJid];
   if (!group) return true;
+  const fallbackGroup = getFallbackGroup(group);
 
   const channel = findChannel(channels, chatJid);
   if (!channel) {
@@ -172,9 +399,10 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   // For non-main groups, check if trigger is required and present
   if (!isMainGroup && group.requiresTrigger !== false) {
     const allowlistCfg = loadSenderAllowlist();
+    const triggerPattern = getGroupTriggerPattern(group);
     const hasTrigger = missedMessages.some(
       (m) =>
-        TRIGGER_PATTERN.test(m.content.trim()) &&
+        triggerPattern.test(m.content.trim()) &&
         (m.is_from_me || isTriggerAllowed(chatJid, m.sender, allowlistCfg)),
     );
     if (!hasTrigger) return true;
@@ -194,8 +422,105 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     'Processing messages',
   );
 
+  const localMeetingMinutesRequest = extractMeetingMinutesRequest(
+    group,
+    missedMessages,
+  );
+  if (localMeetingMinutesRequest !== null) {
+    await channel.setTyping?.(chatJid, true);
+    try {
+      const artifact = generateMeetingMinutesArtifact(
+        localMeetingMinutesRequest,
+      );
+      await channel.sendMessage(
+        chatJid,
+        `${artifact.markdown}\n저장 경로: ${artifact.filePath}\n처리 시간: ${artifact.durationMs}ms`,
+      );
+      logger.info(
+        {
+          group: group.name,
+          chatJid,
+          filePath: artifact.filePath,
+          durationMs: artifact.durationMs,
+        },
+        'Handled meeting minutes request locally',
+      );
+      return true;
+    } catch (err) {
+      await channel.setTyping?.(chatJid, false);
+      lastAgentTimestamp[chatJid] = previousCursor;
+      saveState();
+      logger.error(
+        { group: group.name, chatJid, err },
+        'Local meeting minutes generation failed',
+      );
+      return false;
+    } finally {
+      await channel.setTyping?.(chatJid, false);
+    }
+  }
+
+  const startedAt = Date.now();
+  let statusMessageCount = 0;
+  let progressStatusFinalized = false;
+
   // Track idle timer for closing stdin when agent is idle
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let progressTimeout: ReturnType<typeof setTimeout> | null = null;
+  let progressInterval: ReturnType<typeof setTimeout> | null = null;
+
+  const upsertProgressStatus = async (text: string) => {
+    if (channel.upsertStatusMessage) {
+      await channel.upsertStatusMessage(chatJid, PROGRESS_STATUS_KEY, text);
+      return;
+    }
+    await channel.sendMessage(chatJid, text);
+  };
+
+  const finalizeProgressStatus = async (
+    text: string,
+    createIfMissing = false,
+  ) => {
+    if (progressStatusFinalized) return;
+    progressStatusFinalized = true;
+    if (channel.finalizeStatusMessage && !createIfMissing) {
+      await channel.finalizeStatusMessage(chatJid, PROGRESS_STATUS_KEY, text);
+      return;
+    }
+    if (channel.upsertStatusMessage) {
+      await channel.upsertStatusMessage(chatJid, PROGRESS_STATUS_KEY, text);
+      return;
+    }
+    await channel.sendMessage(chatJid, text);
+  };
+
+  const sendProgressUpdate = async () => {
+    if (outputSentToUser || hadError) return;
+    const elapsedSeconds = Math.max(
+      1,
+      Math.round((Date.now() - startedAt) / 1000),
+    );
+    const text =
+      statusMessageCount === 0
+        ? `작업 접수됨. 현재 처리 중입니다. (${elapsedSeconds}s)`
+        : `아직 작업 중입니다. 진행 시간: ${elapsedSeconds}s`;
+    statusMessageCount += 1;
+    await upsertProgressStatus(text);
+  };
+
+  const stopProgressUpdates = () => {
+    if (progressTimeout) clearTimeout(progressTimeout);
+    if (progressInterval) clearInterval(progressInterval);
+  };
+
+  const startProgressUpdates = () => {
+    progressTimeout = setTimeout(() => {
+      void sendProgressUpdate();
+      progressInterval = setInterval(() => {
+        void sendProgressUpdate();
+      }, 30000);
+    }, 8000);
+  };
 
   const resetIdleTimer = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -208,41 +533,210 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     }, IDLE_TIMEOUT);
   };
 
+  const withVisibleResponseContract = (basePrompt: string) => {
+    const contract = `
+
+[RESPONSE CONTRACT]
+- 작업을 끝냈거나 부분 완료했다면 사용자에게 보낼 한국어 본문을 반드시 남길 것
+- 최소 포함 항목: current state, blocker(if any), next owner or next action
+- <internal> 블록만 출력하고 종료하지 말 것
+- empty success로 끝내지 말 것`;
+
+    if (basePrompt.includes('[RESPONSE CONTRACT]')) {
+      return basePrompt;
+    }
+
+    return `${basePrompt.trim()}\n${contract}`;
+  };
+
   await channel.setTyping?.(chatJid, true);
   let hadError = false;
   let outputSentToUser = false;
+  startProgressUpdates();
 
-  const output = await runAgent(group, prompt, chatJid, async (result) => {
-    // Streaming output callback — called for each agent result
-    if (result.result) {
-      const raw =
-        typeof result.result === 'string'
-          ? result.result
-          : JSON.stringify(result.result);
-      // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
-      const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
-      logger.info({ group: group.name }, `Agent output: ${raw.slice(0, 200)}`);
-      if (text) {
-        await channel.sendMessage(chatJid, text);
-        outputSentToUser = true;
+  const output = await runAgent(
+    group,
+    withVisibleResponseContract(prompt),
+    chatJid,
+    async (result) => {
+      // Streaming output callback — called for each agent result
+      if (result.result) {
+        const raw =
+          typeof result.result === 'string'
+            ? result.result
+            : JSON.stringify(result.result);
+        // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
+        const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
+        logger.info(
+          { group: group.name },
+          `Agent output: ${raw.slice(0, 200)}`,
+        );
+        if (text) {
+          stopProgressUpdates();
+          await finalizeProgressStatus('작업 완료. 최종 응답을 전송했습니다.');
+          await channel.sendMessage(chatJid, text);
+          outputSentToUser = true;
+        }
+        // Only reset idle timer on actual results, not session-update markers (result: null)
+        resetIdleTimer();
       }
-      // Only reset idle timer on actual results, not session-update markers (result: null)
-      resetIdleTimer();
-    }
 
-    if (result.status === 'success') {
-      queue.notifyIdle(chatJid);
-    }
+      if (result.status === 'success' && !result.result) {
+        stopProgressUpdates();
+        if (fallbackGroup) {
+          await upsertProgressStatus(
+            '주 응답 경로에서 본문이 없어 대체 모델로 이어서 처리 중입니다.',
+          );
+        } else {
+          await finalizeProgressStatus(
+            '작업 완료. 사용자에게 전송할 본문 없이 세션만 갱신되었습니다.',
+            true,
+          );
+        }
+        queue.closeStdin(chatJid);
+      }
 
-    if (result.status === 'error') {
-      hadError = true;
-    }
-  });
+      if (result.status === 'success') {
+        queue.notifyIdle(chatJid);
+      }
+
+      if (result.status === 'error') {
+        hadError = true;
+      }
+    },
+  );
 
   await channel.setTyping?.(chatJid, false);
   if (idleTimer) clearTimeout(idleTimer);
+  stopProgressUpdates();
+
+  if (output === 'success' && !outputSentToUser && !hadError) {
+    if (fallbackGroup) {
+      logger.warn(
+        {
+          group: group.name,
+          fallbackProvider: fallbackGroup.containerConfig?.provider,
+          fallbackModel: fallbackGroup.containerConfig?.model,
+        },
+        'Primary provider completed without user-visible output, invoking fallback provider',
+      );
+      await upsertProgressStatus(
+        `주 응답 경로에서 본문이 없어 대체 모델(${fallbackGroup.containerConfig?.provider}:${fallbackGroup.containerConfig?.model || 'default'})로 재시도 중입니다.`,
+      );
+      await channel.setTyping?.(chatJid, true);
+      startProgressUpdates();
+
+      const fallbackOutput = await runAgent(
+        fallbackGroup,
+        withVisibleResponseContract(prompt),
+        chatJid,
+        async (result) => {
+          if (result.result) {
+            const raw =
+              typeof result.result === 'string'
+                ? result.result
+                : JSON.stringify(result.result);
+            const text = raw
+              .replace(/<internal>[\s\S]*?<\/internal>/g, '')
+              .trim();
+            logger.info(
+              { group: fallbackGroup.name },
+              `Fallback agent output: ${raw.slice(0, 200)}`,
+            );
+            if (text) {
+              stopProgressUpdates();
+              await finalizeProgressStatus(
+                '작업 완료. 최종 응답을 전송했습니다.',
+              );
+              await channel.sendMessage(chatJid, text);
+              outputSentToUser = true;
+            }
+            resetIdleTimer();
+          }
+
+          if (result.status === 'success' && !result.result) {
+            stopProgressUpdates();
+            queue.closeStdin(chatJid);
+          }
+
+          if (result.status === 'success') {
+            queue.notifyIdle(chatJid);
+          }
+
+          if (result.status === 'error') {
+            hadError = true;
+          }
+        },
+      );
+
+      await channel.setTyping?.(chatJid, false);
+      if (idleTimer) clearTimeout(idleTimer);
+      stopProgressUpdates();
+
+      if (fallbackOutput === 'success' && !outputSentToUser && !hadError) {
+        logger.warn(
+          {
+            group: group.name,
+            chatJid,
+            fallbackProvider: fallbackGroup.containerConfig?.provider,
+          },
+          'Fallback provider completed without user-visible output',
+        );
+        await finalizeProgressStatus(
+          '작업 완료. 본문이 비어 있어 안내 메시지를 전송했습니다.',
+        );
+        await channel.sendMessage(
+          chatJid,
+          '주 응답 경로와 대체 모델 모두 작업은 끝냈지만 사용자에게 보낼 본문 생성에 실패했습니다. 원인은 요청이 모호해서라기보다 응답 본문이 비어 종료된 것이며, 현재 상태·blocker·next step을 강제하는 복구 규칙이 필요합니다.',
+        );
+        outputSentToUser = true;
+        return true;
+      }
+
+      if (fallbackOutput === 'error' || hadError) {
+        await finalizeProgressStatus(
+          '작업 실패. 재시도하거나 로그를 확인해 주세요.',
+        );
+        if (outputSentToUser) {
+          logger.warn(
+            { group: group.name },
+            'Fallback agent error after output was sent, skipping cursor rollback to prevent duplicates',
+          );
+          return true;
+        }
+        lastAgentTimestamp[chatJid] = previousCursor;
+        saveState();
+        logger.warn(
+          {
+            group: group.name,
+            fallbackProvider: fallbackGroup.containerConfig?.provider,
+          },
+          'Fallback provider error, rolled back message cursor for retry',
+        );
+        return false;
+      }
+
+      return true;
+    }
+
+    logger.warn(
+      { group: group.name, chatJid },
+      'Agent completed without user-visible output',
+    );
+    await finalizeProgressStatus(
+      '작업 완료. 본문이 비어 있어 안내 메시지를 전송했습니다.',
+    );
+    await channel.sendMessage(
+      chatJid,
+      '작업은 완료됐지만 사용자에게 보낼 본문 생성에 실패했습니다. 새 세션 재시도까지 했지만 visible response가 비어 있었고, 현재는 응답 계약을 더 강하게 적용해 복구가 필요합니다.',
+    );
+    outputSentToUser = true;
+  }
 
   if (output === 'error' || hadError) {
+    await finalizeProgressStatus(
+      '작업 실패. 재시도하거나 로그를 확인해 주세요.',
+    );
     // If we already sent output to the user, don't roll back the cursor —
     // the user got their response and re-processing would send duplicates.
     if (outputSentToUser) {
@@ -272,7 +766,13 @@ async function runAgent(
   onOutput?: (output: ContainerOutput) => Promise<void>,
 ): Promise<'success' | 'error'> {
   const isMain = group.isMain === true;
-  const sessionId = sessions[group.folder];
+  const provider =
+    group.containerConfig?.provider === 'codex' ? 'codex' : 'claude';
+  const initialSlot =
+    provider === 'claude'
+      ? getActiveClaudeAuthSlot(group, getRouterState)
+      : undefined;
+  const attemptedSlots = new Set<string>();
 
   // Update tasks snapshot for container to read (filtered by group)
   const tasks = getAllTasks();
@@ -299,50 +799,227 @@ async function runAgent(
     new Set(Object.keys(registeredGroups)),
   );
 
-  // Wrap onOutput to track session ID from streamed results
-  const wrappedOnOutput = onOutput
-    ? async (output: ContainerOutput) => {
-        if (output.newSessionId) {
-          sessions[group.folder] = output.newSessionId;
-          setSession(group.folder, output.newSessionId);
+  const executeAttempt = async (
+    claudeAuthSlot?: string,
+  ): Promise<{ status: 'success' | 'error'; failoverTriggered: boolean }> => {
+    const sessionKey =
+      provider === 'claude'
+        ? getClaudeSessionKey(group.folder, claudeAuthSlot)
+        : group.folder;
+    const reuseSession = shouldReuseSession(group, provider);
+    const sessionId = reuseSession ? sessions[sessionKey] : undefined;
+    let failoverTriggered = false;
+    let codexSessionReset = false;
+    let claudeSessionReset = false;
+    let emittedVisibleOutput = false;
+    let sawClaudeEmptySuccess = false;
+
+    const wrappedOnOutput = onOutput
+      ? async (output: ContainerOutput) => {
+          if (output.newSessionId && reuseSession) {
+            sessions[sessionKey] = output.newSessionId;
+            setSession(sessionKey, output.newSessionId);
+          }
+
+          if (
+            typeof output.result === 'string' &&
+            output.result.trim().length > 0
+          ) {
+            emittedVisibleOutput = true;
+          }
+
+          if (
+            provider === 'claude' &&
+            output.status === 'success' &&
+            output.result == null
+          ) {
+            sawClaudeEmptySuccess = true;
+          }
+
+          if (
+            provider === 'claude' &&
+            output.status === 'error' &&
+            sawClaudeEmptySuccess &&
+            isClaudeMissingSessionText(output.error)
+          ) {
+            return;
+          }
+
+          if (
+            provider === 'claude' &&
+            getClaudeAuthSlots(group).length > 1 &&
+            shouldFailoverClaudeOutput(output)
+          ) {
+            failoverTriggered = true;
+            return;
+          }
+
+          await onOutput(output);
         }
-        await onOutput(output);
-      }
-    : undefined;
+      : undefined;
 
-  try {
-    const output = await runContainerAgent(
-      group,
-      {
-        prompt,
-        sessionId,
-        groupFolder: group.folder,
-        chatJid,
-        isMain,
-        assistantName: ASSISTANT_NAME,
-      },
-      (proc, containerName) =>
-        queue.registerProcess(chatJid, proc, containerName, group.folder),
-      wrappedOnOutput,
-    );
-
-    if (output.newSessionId) {
-      sessions[group.folder] = output.newSessionId;
-      setSession(group.folder, output.newSessionId);
-    }
-
-    if (output.status === 'error') {
-      logger.error(
-        { group: group.name, error: output.error },
-        'Container agent error',
+    const runAttempt = (currentSessionId?: string) =>
+      runContainerAgent(
+        group,
+        {
+          prompt,
+          sessionId: currentSessionId,
+          groupFolder: group.folder,
+          chatJid,
+          isMain,
+          assistantName: ASSISTANT_NAME,
+          claudeAuthSlot,
+        },
+        (proc, containerName) =>
+          queue.registerProcess(chatJid, proc, containerName, group.folder),
+        wrappedOnOutput,
       );
-      return 'error';
+
+    try {
+      let output = await runAttempt(sessionId);
+
+      if (
+        provider === 'claude' &&
+        sessionId &&
+        output.status === 'success' &&
+        output.result == null &&
+        !emittedVisibleOutput
+      ) {
+        logger.warn(
+          { group: group.name, sessionKey },
+          'Claude session completed with no visible output, resetting and retrying fresh thread',
+        );
+        delete sessions[sessionKey];
+        deleteSession(sessionKey);
+        claudeSessionReset = true;
+        output = await runAttempt(undefined);
+      }
+
+      if (
+        provider === 'claude' &&
+        sessionId &&
+        output.status === 'error' &&
+        isClaudeMissingSessionText(output.error)
+      ) {
+        logger.warn(
+          { group: group.name, sessionKey },
+          'Claude session became invalid, resetting and retrying fresh thread',
+        );
+        delete sessions[sessionKey];
+        deleteSession(sessionKey);
+        claudeSessionReset = true;
+        output = await runAttempt(undefined);
+      }
+
+      if (
+        provider === 'codex' &&
+        sessionId &&
+        output.status === 'error' &&
+        isCodexContextOverflowText(output.error)
+      ) {
+        logger.warn(
+          { group: group.name, sessionKey },
+          'Codex session exceeded context window, resetting and retrying fresh thread',
+        );
+        delete sessions[sessionKey];
+        deleteSession(sessionKey);
+        codexSessionReset = true;
+        output = await runAttempt(undefined);
+      }
+
+      if (
+        provider === 'codex' &&
+        sessionId &&
+        output.status === 'error' &&
+        output.error?.includes('Codex timed out after')
+      ) {
+        logger.warn(
+          { group: group.name, sessionKey },
+          'Codex session timed out, resetting and retrying fresh thread',
+        );
+        delete sessions[sessionKey];
+        deleteSession(sessionKey);
+        codexSessionReset = true;
+        output = await runAttempt(undefined);
+      }
+
+      if (output.newSessionId && reuseSession) {
+        sessions[sessionKey] = output.newSessionId;
+        setSession(sessionKey, output.newSessionId);
+      }
+
+      if (
+        provider === 'claude' &&
+        getClaudeAuthSlots(group).length > 1 &&
+        shouldFailoverClaudeOutput(output)
+      ) {
+        failoverTriggered = true;
+      }
+
+      if (output.status === 'error') {
+        logger.error(
+          {
+            group: group.name,
+            error: output.error,
+            claudeAuthSlot,
+            codexSessionReset,
+            claudeSessionReset,
+          },
+          'Container agent error',
+        );
+        return { status: 'error', failoverTriggered };
+      }
+
+      if (codexSessionReset) {
+        logger.info(
+          { group: group.name, sessionKey, newSessionId: output.newSessionId },
+          'Codex session reset recovery succeeded with fresh thread',
+        );
+      }
+
+      if (claudeSessionReset) {
+        logger.info(
+          { group: group.name, sessionKey, newSessionId: output.newSessionId },
+          'Claude session reset recovery succeeded with fresh thread',
+        );
+      }
+
+      return { status: 'success', failoverTriggered };
+    } catch (err) {
+      logger.error({ group: group.name, err, claudeAuthSlot }, 'Agent error');
+      return { status: 'error', failoverTriggered };
+    }
+  };
+
+  let currentSlot = initialSlot;
+  while (true) {
+    if (currentSlot) attemptedSlots.add(currentSlot);
+    const attempt = await executeAttempt(currentSlot);
+    if (
+      provider === 'claude' &&
+      getClaudeAuthSlots(group).length > 1 &&
+      attempt.failoverTriggered
+    ) {
+      const nextSlot = getNextClaudeAuthSlot(
+        group,
+        currentSlot,
+        attemptedSlots,
+      );
+      if (nextSlot) {
+        logger.warn(
+          { group: group.name, fromSlot: currentSlot, toSlot: nextSlot },
+          'Claude auth slot failover triggered',
+        );
+        setActiveClaudeAuthSlot(group, nextSlot);
+        currentSlot = nextSlot;
+        continue;
+      }
     }
 
-    return 'success';
-  } catch (err) {
-    logger.error({ group: group.name, err }, 'Agent error');
-    return 'error';
+    if (provider === 'claude' && currentSlot) {
+      setActiveClaudeAuthSlot(group, currentSlot);
+    }
+    return attempt.status;
   }
 }
 
@@ -400,9 +1077,10 @@ async function startMessageLoop(): Promise<void> {
           // context when a trigger eventually arrives.
           if (needsTrigger) {
             const allowlistCfg = loadSenderAllowlist();
+            const triggerPattern = getGroupTriggerPattern(group);
             const hasTrigger = groupMessages.some(
               (m) =>
-                TRIGGER_PATTERN.test(m.content.trim()) &&
+                triggerPattern.test(m.content.trim()) &&
                 (m.is_from_me ||
                   isTriggerAllowed(chatJid, m.sender, allowlistCfg)),
             );
@@ -428,6 +1106,26 @@ async function startMessageLoop(): Promise<void> {
             lastAgentTimestamp[chatJid] =
               messagesToSend[messagesToSend.length - 1].timestamp;
             saveState();
+            logger.info(
+              { chatJid, group: group.name, count: messagesToSend.length },
+              'Continuing previous in-flight work with new message context',
+            );
+            const progressPromise = channel.upsertStatusMessage
+              ? channel.upsertStatusMessage(
+                  chatJid,
+                  PROGRESS_STATUS_KEY,
+                  '이전 작업을 이어서 진행 중입니다. 새 요청을 반영했습니다.',
+                )
+              : channel.sendMessage(
+                  chatJid,
+                  '이전 작업을 이어서 진행 중입니다. 새 요청을 반영했습니다.',
+                );
+            progressPromise.catch((err) =>
+              logger.warn(
+                { chatJid, err },
+                'Failed to send in-progress continuation status',
+              ),
+            );
             // Show typing indicator while the container processes the piped message
             channel
               .setTyping?.(chatJid, true)
@@ -476,6 +1174,7 @@ async function main(): Promise<void> {
   logger.info('Database initialized');
   loadState();
   restoreRemoteControl();
+  refreshGroupSnapshots();
 
   // Start credential proxy (containers route API calls through this)
   const proxyServer = await startCredentialProxy(
@@ -615,10 +1314,57 @@ async function main(): Promise<void> {
     },
   });
   startIpcWatcher({
-    sendMessage: (jid, text) => {
+    sendMessage: async (jid, text, sourceGroup) => {
+      const relay = resolveRelayTargetFromText(jid, text, sourceGroup);
+      if (relay) {
+        const sourceEntry = Object.entries(registeredGroups).find(
+          ([, group]) => group.folder === sourceGroup,
+        );
+        const sourceName = sourceEntry?.[1]?.name || sourceGroup || 'system';
+        const now = new Date().toISOString();
+
+        storeChatMetadata(relay.targetJid, now);
+        storeMessage({
+          id: `ipc-${sourceGroup || 'system'}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          chat_jid: relay.targetJid,
+          sender: `ipc:${sourceGroup || 'system'}`,
+          sender_name: sourceName,
+          content: relay.text,
+          timestamp: now,
+          is_from_me: false,
+          is_bot_message: false,
+        });
+        queue.enqueueMessageCheck(relay.targetJid);
+        logger.info(
+          { sourceGroup, sourceJid: jid, targetJid: relay.targetJid },
+          'IPC send_message rerouted to internal relay',
+        );
+        return;
+      }
+
       const channel = findChannel(channels, jid);
       if (!channel) throw new Error(`No channel for JID: ${jid}`);
       return channel.sendMessage(jid, text);
+    },
+    injectMessage: (jid, text, sourceGroup, sender) => {
+      const now = new Date().toISOString();
+      const sourceEntry = Object.entries(registeredGroups).find(
+        ([, group]) => group.folder === sourceGroup,
+      );
+      const sourceName = sourceEntry?.[1]?.name || sourceGroup;
+
+      storeChatMetadata(jid, now);
+      storeMessage({
+        id: `ipc-${sourceGroup}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        chat_jid: jid,
+        sender: `ipc:${sourceGroup}`,
+        sender_name: sender || sourceName,
+        content: text,
+        timestamp: now,
+        is_from_me: false,
+        is_bot_message: false,
+      });
+      queue.enqueueMessageCheck(jid);
     },
     registeredGroups: () => registeredGroups,
     registerGroup,

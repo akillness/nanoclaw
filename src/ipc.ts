@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { execFile } from 'child_process';
 
 import { CronExpressionParser } from 'cron-parser';
 
@@ -11,7 +12,17 @@ import { logger } from './logger.js';
 import { RegisteredGroup } from './types.js';
 
 export interface IpcDeps {
-  sendMessage: (jid: string, text: string) => Promise<void>;
+  sendMessage: (
+    jid: string,
+    text: string,
+    sourceGroup?: string,
+  ) => Promise<void>;
+  injectMessage: (
+    jid: string,
+    text: string,
+    sourceGroup: string,
+    sender?: string,
+  ) => void;
   registeredGroups: () => Record<string, RegisteredGroup>;
   registerGroup: (jid: string, group: RegisteredGroup) => void;
   syncGroups: (force: boolean) => Promise<void>;
@@ -25,6 +36,271 @@ export interface IpcDeps {
 }
 
 let ipcWatcherRunning = false;
+
+const DISCORD_GROUP_ALIASES: Record<string, string[]> = {
+  nanoclaw_pd: [
+    '@nanoclaw_pd',
+    'nanoclaw_pd',
+    '@pd',
+    'pd',
+    '@pm',
+    'pm',
+    '@피디',
+    '피디',
+    '@피디가재',
+    '피디가재',
+  ],
+  nanoclaw_ai: [
+    '@nanoclaw_ai',
+    'nanoclaw_ai',
+    '@ai',
+    'ai',
+    '@에이아이',
+    '에이아이',
+    '@AI가재',
+    'AI가재',
+  ],
+  nanoclaw_news: [
+    '@nanoclaw_news',
+    'nanoclaw_news',
+    '@news',
+    'news',
+    '@뉴스',
+    '뉴스',
+    '@뉴스가재',
+    '뉴스가재',
+  ],
+  nanoclaw_engine: [
+    '@nanoclaw_engine',
+    'nanoclaw_engine',
+    '@engine',
+    'engine',
+    '@엔진',
+    '엔진',
+    '@엔진가재',
+    '엔진가재',
+  ],
+};
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripAddressPrefix(text: string, token: string): string {
+  return text
+    .replace(
+      new RegExp(`^\\s*${escapeRegex(token)}(?=\\s|$|[,:-])\\s*`, 'i'),
+      '',
+    )
+    .trimStart();
+}
+
+function resolveRelayTarget(
+  sourceJid: string,
+  text: string,
+  sourceGroup: string,
+  registeredGroups: Record<string, RegisteredGroup>,
+): { targetJid: string; text: string } | null {
+  const sourceRoot = getJidRoot(sourceJid);
+  const candidates = Object.entries(registeredGroups)
+    .filter(([jid, group]) => getJidRoot(jid) === sourceRoot)
+    .filter(([, group]) => group.folder !== sourceGroup);
+
+  for (const [targetJid, group] of candidates) {
+    const aliases = DISCORD_GROUP_ALIASES[group.folder] || [group.trigger];
+    for (const alias of aliases) {
+      if (
+        !text
+          .trimStart()
+          .match(new RegExp(`^${escapeRegex(alias)}(?=\\s|$|[,:-])`, 'i'))
+      ) {
+        continue;
+      }
+      const stripped = stripAddressPrefix(text, alias);
+      return {
+        targetJid,
+        text: stripped || text,
+      };
+    }
+  }
+
+  return null;
+}
+
+function getJidRoot(jid: string): string {
+  const separatorIndex = jid.indexOf('::');
+  return separatorIndex >= 0 ? jid.slice(0, separatorIndex) : jid;
+}
+
+function findJidByFolder(
+  registeredGroups: Record<string, RegisteredGroup>,
+  folder: string,
+): string | undefined {
+  return Object.entries(registeredGroups).find(
+    ([, group]) => group.folder === folder,
+  )?.[0];
+}
+
+function buildWorkItemEnvelope(
+  workItem: Record<string, unknown> | undefined,
+): string {
+  if (!workItem) return '';
+  const filtered = Object.fromEntries(
+    Object.entries(workItem).filter(
+      ([, value]) => value !== undefined && value !== null && value !== '',
+    ),
+  );
+  if (Object.keys(filtered).length === 0) return '';
+  return [
+    '[WORK_ITEM]',
+    JSON.stringify(filtered, null, 2),
+    '[/WORK_ITEM]',
+    '',
+  ].join('\n');
+}
+
+function writeStatusEvent(
+  sourceGroup: string,
+  event: Record<string, unknown>,
+): void {
+  const statusDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'status-events');
+  fs.mkdirSync(statusDir, { recursive: true });
+
+  const entry = {
+    ...event,
+    recordedAt: new Date().toISOString(),
+    sourceGroup,
+  };
+
+  fs.appendFileSync(
+    path.join(statusDir, 'events.jsonl'),
+    `${JSON.stringify(entry)}\n`,
+  );
+
+  const latestPath = path.join(statusDir, 'latest.json');
+  let latest: Record<string, unknown> = {};
+  try {
+    latest = JSON.parse(fs.readFileSync(latestPath, 'utf-8')) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    latest = {};
+  }
+
+  const workItemId =
+    typeof event.workItemId === 'string' && event.workItemId
+      ? event.workItemId
+      : `__latest__:${sourceGroup}`;
+
+  latest[workItemId] = entry;
+  fs.writeFileSync(latestPath, JSON.stringify(latest, null, 2));
+}
+
+async function runGmailHelperRequest(sourceGroup: string, filePath: string) {
+  const requestsDir = path.dirname(filePath);
+  const responsesDir = path.join(path.dirname(requestsDir), 'responses');
+  fs.mkdirSync(responsesDir, { recursive: true });
+
+  const request = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as {
+    id?: string;
+    tool?: string;
+    command?: string;
+    args?: string[];
+  };
+
+  const responsePath = path.join(
+    responsesDir,
+    `${request.id || path.basename(filePath, '.json')}.json`,
+  );
+
+  if (request.tool !== 'gmail_helper' || !request.command) {
+    fs.writeFileSync(
+      responsePath,
+      JSON.stringify(
+        {
+          ok: false,
+          error: 'Unsupported host tool request',
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  const helperPath = path.join(
+    process.cwd(),
+    'groups',
+    sourceGroup,
+    'gmail_helper.py',
+  );
+
+  const argv = [helperPath, request.command, ...(request.args || [])];
+  const result = await new Promise<{
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+    exitCode: number;
+    error?: string;
+  }>((resolve) => {
+    execFile(
+      'python3',
+      argv,
+      { cwd: path.dirname(helperPath) },
+      (error, stdout, stderr) => {
+        resolve({
+          ok: !error,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          exitCode:
+            typeof error?.code === 'number' ? error.code : error ? 1 : 0,
+          error: error ? error.message : undefined,
+        });
+      },
+    );
+  });
+
+  fs.writeFileSync(responsePath, JSON.stringify(result, null, 2));
+}
+
+async function runGmailHelperCommand(
+  sourceGroup: string,
+  command: string,
+  args: string[],
+) {
+  const helperPath = path.join(
+    process.cwd(),
+    'groups',
+    sourceGroup,
+    'gmail_helper.py',
+  );
+
+  const argv = [helperPath, command, ...args];
+  return await new Promise<{
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+    exitCode: number;
+    error?: string;
+  }>((resolve) => {
+    execFile(
+      'python3',
+      argv,
+      { cwd: path.dirname(helperPath) },
+      (error, stdout, stderr) => {
+        resolve({
+          ok: !error,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          exitCode:
+            typeof error?.code === 'number' ? error.code : error ? 1 : 0,
+          error: error ? error.message : undefined,
+        });
+      },
+    );
+  });
+}
 
 export function startIpcWatcher(deps: IpcDeps): void {
   if (ipcWatcherRunning) {
@@ -80,7 +356,31 @@ export function startIpcWatcher(deps: IpcDeps): void {
                   isMain ||
                   (targetGroup && targetGroup.folder === sourceGroup)
                 ) {
-                  await deps.sendMessage(data.chatJid, data.text);
+                  const relay = resolveRelayTarget(
+                    data.chatJid,
+                    data.text,
+                    sourceGroup,
+                    registeredGroups,
+                  );
+                  if (relay) {
+                    const relayGroup = registeredGroups[relay.targetJid];
+                    const relayText =
+                      relayGroup?.requiresTrigger === false
+                        ? relay.text
+                        : `${relayGroup?.trigger || ''} ${relay.text}`.trim();
+                    deps.injectMessage(relay.targetJid, relayText, sourceGroup);
+                    logger.info(
+                      {
+                        sourceGroup,
+                        sourceJid: data.chatJid,
+                        targetJid: relay.targetJid,
+                      },
+                      'IPC message rerouted to internal relay',
+                    );
+                    fs.unlinkSync(filePath);
+                    continue;
+                  }
+                  await deps.sendMessage(data.chatJid, data.text, sourceGroup);
                   logger.info(
                     { chatJid: data.chatJid, sourceGroup },
                     'IPC message sent',
@@ -144,6 +444,49 @@ export function startIpcWatcher(deps: IpcDeps): void {
       } catch (err) {
         logger.error({ err, sourceGroup }, 'Error reading IPC tasks directory');
       }
+
+      // Process host tool requests from this group's IPC directory
+      try {
+        const hostToolRequestDirs = [
+          path.join(
+            process.cwd(),
+            'groups',
+            sourceGroup,
+            '.host-tools',
+            'requests',
+          ),
+          path.join(
+            process.cwd(),
+            'groups',
+            sourceGroup,
+            'host-tools',
+            'requests',
+          ),
+        ];
+        for (const hostToolRequestsDir of hostToolRequestDirs) {
+          if (!fs.existsSync(hostToolRequestsDir)) continue;
+          const requestFiles = fs
+            .readdirSync(hostToolRequestsDir)
+            .filter((f) => f.endsWith('.json'));
+          for (const file of requestFiles) {
+            const filePath = path.join(hostToolRequestsDir, file);
+            try {
+              await runGmailHelperRequest(sourceGroup, filePath);
+              fs.unlinkSync(filePath);
+            } catch (err) {
+              logger.error(
+                { file, sourceGroup, err, hostToolRequestsDir },
+                'Error processing host tool request',
+              );
+            }
+          }
+        }
+      } catch (err) {
+        logger.error(
+          { err, sourceGroup },
+          'Error reading IPC host-tools directory',
+        );
+      }
     }
 
     setTimeout(processIpcFiles, IPC_POLL_INTERVAL);
@@ -164,6 +507,8 @@ export async function processTaskIpc(
     groupFolder?: string;
     chatJid?: string;
     targetJid?: string;
+    text?: string;
+    sender?: string;
     // For register_group
     jid?: string;
     name?: string;
@@ -171,6 +516,9 @@ export async function processTaskIpc(
     trigger?: string;
     requiresTrigger?: boolean;
     containerConfig?: RegisteredGroup['containerConfig'];
+    command?: string;
+    args?: string[];
+    responsePath?: string;
   },
   sourceGroup: string, // Verified identity from IPC directory
   isMain: boolean, // Verified from directory path
@@ -273,6 +621,83 @@ export async function processTaskIpc(
       }
       break;
 
+    case 'relay_message':
+      if (!data.targetJid || !data.text) {
+        logger.warn({ sourceGroup, data }, 'Invalid relay_message payload');
+        break;
+      }
+
+      {
+        const relayData = data as typeof data & {
+          workItem?: Record<string, unknown>;
+        };
+        const sourceJid = findJidByFolder(registeredGroups, sourceGroup);
+        const targetGroup = registeredGroups[data.targetJid];
+
+        if (!sourceJid) {
+          logger.warn(
+            { sourceGroup, targetJid: data.targetJid },
+            'relay_message blocked: source group is not registered',
+          );
+          break;
+        }
+
+        if (!targetGroup) {
+          logger.warn(
+            { sourceGroup, targetJid: data.targetJid },
+            'relay_message blocked: target group not registered',
+          );
+          break;
+        }
+
+        const sameConversation =
+          getJidRoot(sourceJid) === getJidRoot(data.targetJid);
+        const isAuthorized =
+          isMain || (sameConversation && targetGroup.folder !== sourceGroup);
+
+        if (!isAuthorized) {
+          logger.warn(
+            { sourceGroup, sourceJid, targetJid: data.targetJid },
+            'Unauthorized relay_message attempt blocked',
+          );
+          break;
+        }
+
+        const relayText = `${buildWorkItemEnvelope(relayData.workItem)}${
+          targetGroup.requiresTrigger === false
+            ? data.text
+            : `${targetGroup.trigger} ${data.text}`
+        }`;
+
+        deps.injectMessage(data.targetJid, relayText, sourceGroup, data.sender);
+        logger.info(
+          { sourceGroup, sourceJid, targetJid: data.targetJid },
+          'IPC relay_message injected',
+        );
+      }
+      break;
+
+    case 'status_event':
+      {
+        const eventData = data as typeof data & {
+          event?: Record<string, unknown>;
+        };
+        if (!eventData.event || typeof eventData.event !== 'object') {
+          logger.warn({ sourceGroup, data }, 'Invalid status_event payload');
+          break;
+        }
+        writeStatusEvent(sourceGroup, eventData.event);
+        logger.info(
+          {
+            sourceGroup,
+            workItemId: eventData.event.workItemId,
+            state: eventData.event.state,
+          },
+          'Structured status event recorded via IPC',
+        );
+      }
+      break;
+
     case 'pause_task':
       if (data.taskId) {
         const task = getTaskById(data.taskId);
@@ -324,6 +749,30 @@ export async function processTaskIpc(
             'Unauthorized task cancel attempt',
           );
         }
+      }
+      break;
+
+    case 'gmail_helper_request':
+      if (!data.command || !data.responsePath) {
+        logger.warn(
+          { sourceGroup, data },
+          'Invalid gmail_helper_request payload',
+        );
+        break;
+      }
+
+      {
+        const result = await runGmailHelperCommand(
+          sourceGroup,
+          data.command,
+          data.args || [],
+        );
+        fs.mkdirSync(path.dirname(data.responsePath), { recursive: true });
+        fs.writeFileSync(data.responsePath, JSON.stringify(result, null, 2));
+        logger.info(
+          { sourceGroup, command: data.command, exitCode: result.exitCode },
+          'Gmail helper request processed via IPC task',
+        );
       }
       break;
 

@@ -112,6 +112,10 @@ export async function run(_args: string[]): Promise<void> {
     'SLACK_BOT_TOKEN',
     'SLACK_APP_TOKEN',
     'DISCORD_BOT_TOKEN',
+    'DISCORD_BOT_TOKEN_NANOCLAW_PD',
+    'DISCORD_BOT_TOKEN_NANOCLAW_AI',
+    'DISCORD_BOT_TOKEN_NANOCLAW_NEWS',
+    'DISCORD_BOT_TOKEN_NANOCLAW_ENGINE',
   ]);
 
   const channelAuth: Record<string, string> = {};
@@ -132,7 +136,18 @@ export async function run(_args: string[]): Promise<void> {
   ) {
     channelAuth.slack = 'configured';
   }
-  if (process.env.DISCORD_BOT_TOKEN || envVars.DISCORD_BOT_TOKEN) {
+  if (
+    process.env.DISCORD_BOT_TOKEN ||
+    envVars.DISCORD_BOT_TOKEN ||
+    process.env.DISCORD_BOT_TOKEN_NANOCLAW_PD ||
+    envVars.DISCORD_BOT_TOKEN_NANOCLAW_PD ||
+    process.env.DISCORD_BOT_TOKEN_NANOCLAW_AI ||
+    envVars.DISCORD_BOT_TOKEN_NANOCLAW_AI ||
+    process.env.DISCORD_BOT_TOKEN_NANOCLAW_NEWS ||
+    envVars.DISCORD_BOT_TOKEN_NANOCLAW_NEWS ||
+    process.env.DISCORD_BOT_TOKEN_NANOCLAW_ENGINE ||
+    envVars.DISCORD_BOT_TOKEN_NANOCLAW_ENGINE
+  ) {
     channelAuth.discord = 'configured';
   }
 

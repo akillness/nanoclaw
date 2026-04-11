@@ -36,9 +36,16 @@ const THIRD_GROUP: RegisteredGroup = {
 
 let groups: Record<string, RegisteredGroup>;
 let deps: IpcDeps;
+let relayedMessages: Array<{
+  jid: string;
+  text: string;
+  sourceGroup: string;
+  sender?: string;
+}>;
 
 beforeEach(() => {
   _initTestDatabase();
+  relayedMessages = [];
 
   groups = {
     'main@g.us': MAIN_GROUP,
@@ -53,6 +60,9 @@ beforeEach(() => {
 
   deps = {
     sendMessage: async () => {},
+    injectMessage: (jid, text, sourceGroup, sender) => {
+      relayedMessages.push({ jid, text, sourceGroup, sender });
+    },
     registeredGroups: () => groups,
     registerGroup: (jid, group) => {
       groups[jid] = group;
@@ -674,5 +684,73 @@ describe('register_group success', () => {
     );
 
     expect(getRegisteredGroup('partial@g.us')).toBeUndefined();
+  });
+});
+
+describe('relay_message authorization', () => {
+  beforeEach(() => {
+    groups = {
+      'dc:123::main': { ...MAIN_GROUP, folder: 'discord_main' },
+      'dc:123::other': { ...OTHER_GROUP, folder: 'discord_other' },
+      'dc:123::third': { ...THIRD_GROUP, folder: 'discord_third' },
+      'dc:999::outside': {
+        ...THIRD_GROUP,
+        folder: 'discord_outside',
+        name: 'Outside',
+      },
+    };
+  });
+
+  it('non-main group can relay to another group in the same conversation', async () => {
+    await processTaskIpc(
+      {
+        type: 'relay_message',
+        targetJid: 'dc:123::third',
+        text: 'please summarize this',
+        sender: 'nanoclaw_ai',
+      },
+      'discord_other',
+      false,
+      deps,
+    );
+
+    expect(relayedMessages).toHaveLength(1);
+    expect(relayedMessages[0]).toEqual({
+      jid: 'dc:123::third',
+      text: '@Andy please summarize this',
+      sourceGroup: 'discord_other',
+      sender: 'nanoclaw_ai',
+    });
+  });
+
+  it('non-main group cannot relay to a different conversation', async () => {
+    await processTaskIpc(
+      {
+        type: 'relay_message',
+        targetJid: 'dc:999::outside',
+        text: 'blocked',
+      },
+      'discord_other',
+      false,
+      deps,
+    );
+
+    expect(relayedMessages).toHaveLength(0);
+  });
+
+  it('main group can relay across conversations', async () => {
+    await processTaskIpc(
+      {
+        type: 'relay_message',
+        targetJid: 'dc:999::outside',
+        text: 'cross channel relay',
+      },
+      'discord_main',
+      true,
+      deps,
+    );
+
+    expect(relayedMessages).toHaveLength(1);
+    expect(relayedMessages[0].jid).toBe('dc:999::outside');
   });
 });

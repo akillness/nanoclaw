@@ -21,6 +21,9 @@ groups/global/*
 # Secrets
 *.keys.json
 .env
+agent-secrets/
+agent-workspace/gworkspace-auth/
+agent-workspace/google-workspace-auth/
 
 # Temp files
 .tmp-*

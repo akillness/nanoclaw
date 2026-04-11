@@ -11,6 +11,14 @@ vi.mock('./logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
 
+const { mockExecFileSync } = vi.hoisted(() => ({
+  mockExecFileSync: vi.fn(),
+}));
+
+vi.mock('child_process', () => ({
+  execFileSync: mockExecFileSync,
+}));
+
 import { startCredentialProxy } from './credential-proxy.js';
 
 function makeRequest(
@@ -188,5 +196,19 @@ describe('credential-proxy', () => {
 
     expect(res.statusCode).toBe(502);
     expect(res.body).toBe('Bad Gateway');
+  });
+
+  it('serves GitHub credentials from gh auth token', async () => {
+    mockExecFileSync.mockReturnValueOnce('gho_testtoken\n');
+    proxyPort = await startProxy({ ANTHROPIC_API_KEY: 'sk-ant-real-key' });
+
+    const res = await makeRequest(proxyPort, {
+      method: 'GET',
+      path: '/github/git-credential',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain('username=x-access-token');
+    expect(res.body).toContain('password=gho_testtoken');
   });
 });

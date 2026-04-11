@@ -389,6 +389,8 @@ async function runQuery(
     log(`Additional directories: ${extraDirs.join(', ')}`);
   }
 
+  const configuredModel = process.env.NANOCLAW_MODEL?.trim() || undefined;
+
   for await (const message of query({
     prompt: stream,
     options: {
@@ -399,6 +401,7 @@ async function runQuery(
       systemPrompt: globalClaudeMd
         ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
         : undefined,
+      settings: configuredModel ? { model: configuredModel } : undefined,
       allowedTools: [
         'Bash',
         'Read', 'Write', 'Edit', 'Glob', 'Grep',

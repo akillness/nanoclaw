@@ -14,6 +14,7 @@ import { CronExpressionParser } from 'cron-parser';
 const IPC_DIR = '/workspace/ipc';
 const MESSAGES_DIR = path.join(IPC_DIR, 'messages');
 const TASKS_DIR = path.join(IPC_DIR, 'tasks');
+const AVAILABLE_GROUPS_FILE = path.join(IPC_DIR, 'available_groups.json');
 
 // Context from environment variables (set by the agent runner)
 const chatJid = process.env.NANOCLAW_CHAT_JID!;
@@ -34,10 +35,115 @@ function writeIpcFile(dir: string, data: object): string {
   return filename;
 }
 
+function readAvailableGroups(): Array<{
+  jid: string;
+  name: string;
+  lastActivity: string | null;
+  isRegistered: boolean;
+}> {
+  if (!fs.existsSync(AVAILABLE_GROUPS_FILE)) return [];
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(AVAILABLE_GROUPS_FILE, 'utf-8'),
+    ) as {
+      groups?: Array<{
+        jid: string;
+        name: string;
+        lastActivity: string | null;
+        isRegistered: boolean;
+      }>;
+    };
+    return parsed.groups ?? [];
+  } catch {
+    return [];
+  }
+}
+
 const server = new McpServer({
   name: 'nanoclaw',
   version: '1.0.0',
 });
+
+server.tool(
+  'list_groups',
+  'List agent groups visible to this agent. Use this before handing work to another group.',
+  {},
+  async () => {
+    const groups = readAvailableGroups().filter((group) => group.isRegistered);
+    if (groups.length === 0) {
+      return {
+        content: [
+          { type: 'text' as const, text: 'No visible registered groups.' },
+        ],
+      };
+    }
+
+    const formatted = groups
+      .map(
+        (group) =>
+          `- ${group.name} | jid=${group.jid} | last=${group.lastActivity || 'unknown'}`,
+      )
+      .join('\n');
+
+    return {
+      content: [
+        { type: 'text' as const, text: `Visible groups:\n${formatted}` },
+      ],
+    };
+  },
+);
+
+server.tool(
+  'handoff_to_group',
+  'Relay a task or context to another registered agent group in the same Discord conversation. The target agent receives it as a new inbound message and can reply in its own bot identity.',
+  {
+    target_jid: z
+      .string()
+      .describe('Target group JID from list_groups or available_groups.json'),
+    text: z.string().describe('Instruction or context to send to the target agent'),
+    sender: z
+      .string()
+      .optional()
+      .describe('Optional sender label shown to the target agent'),
+  },
+  async (args) => {
+    const visibleGroups = new Set(
+      readAvailableGroups()
+        .filter((group) => group.isRegistered)
+        .map((group) => group.jid),
+    );
+
+    if (!visibleGroups.has(args.target_jid)) {
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `Target group not visible: ${args.target_jid}`,
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    writeIpcFile(TASKS_DIR, {
+      type: 'relay_message',
+      targetJid: args.target_jid,
+      text: args.text,
+      sender: args.sender,
+      groupFolder,
+      timestamp: new Date().toISOString(),
+    });
+
+    return {
+      content: [
+        {
+          type: 'text' as const,
+          text: `Handoff queued for ${args.target_jid}.`,
+        },
+      ],
+    };
+  },
+);
 
 server.tool(
   'send_message',

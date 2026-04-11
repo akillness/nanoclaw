@@ -14,6 +14,7 @@ import {
   DATA_DIR,
   GROUPS_DIR,
   IDLE_TIMEOUT,
+  STORE_DIR,
   TIMEZONE,
 } from './config.js';
 import { resolveGroupFolderPath, resolveGroupIpcPath } from './group-folder.js';
@@ -25,7 +26,7 @@ import {
   readonlyMountArgs,
   stopContainer,
 } from './container-runtime.js';
-import { detectAuthMode } from './credential-proxy.js';
+import { detectAuthModeForSlot } from './credential-proxy.js';
 import { validateAdditionalMounts } from './mount-security.js';
 import { RegisteredGroup } from './types.js';
 
@@ -41,6 +42,7 @@ export interface ContainerInput {
   isMain: boolean;
   isScheduledTask?: boolean;
   assistantName?: string;
+  claudeAuthSlot?: string;
 }
 
 export interface ContainerOutput {
@@ -54,6 +56,125 @@ interface VolumeMount {
   hostPath: string;
   containerPath: string;
   readonly: boolean;
+}
+
+function getGroupProvider(group: RegisteredGroup): 'claude' | 'codex' {
+  return group.containerConfig?.provider === 'codex' ? 'codex' : 'claude';
+}
+
+function getGroupModel(group: RegisteredGroup): string | undefined {
+  const model = group.containerConfig?.model?.trim();
+  return model ? model : undefined;
+}
+
+function getCodexSandboxMode(
+  group: RegisteredGroup,
+): 'read-only' | 'workspace-write' | 'danger-full-access' {
+  const mode = group.containerConfig?.sandboxMode;
+  if (
+    mode === 'read-only' ||
+    mode === 'workspace-write' ||
+    mode === 'danger-full-access'
+  ) {
+    return mode;
+  }
+  return 'workspace-write';
+}
+
+function getCodexBinary(): string {
+  const configured = process.env.CODEX_BIN?.trim();
+  if (configured) return configured;
+
+  const sibling = path.join(path.dirname(process.execPath), 'codex');
+  return fs.existsSync(sibling) ? sibling : 'codex';
+}
+
+function buildCodexPrompt(
+  group: RegisteredGroup,
+  input: ContainerInput,
+): string {
+  const sections: string[] = [];
+  const groupDir = resolveGroupFolderPath(group.folder);
+  const groupMemory = path.join(groupDir, 'CLAUDE.md');
+  const globalMemory = path.join(GROUPS_DIR, 'global', 'CLAUDE.md');
+  const bridgeScript = path.join(process.cwd(), 'scripts', 'agent-bridge.py');
+  const groupBridgeScript = path.join(groupDir, 'agent-bridge.py');
+
+  if (fs.existsSync(globalMemory)) {
+    sections.push(
+      'Global operating guidance:\n' + fs.readFileSync(globalMemory, 'utf-8'),
+    );
+  }
+
+  if (fs.existsSync(groupMemory)) {
+    sections.push(
+      `Group operating guidance for ${group.name}:\n` +
+        fs.readFileSync(groupMemory, 'utf-8'),
+    );
+  }
+
+  if (input.isScheduledTask) {
+    sections.push(
+      '[SCHEDULED TASK] The following request was triggered automatically.',
+    );
+  }
+
+  const additionalMounts = group.containerConfig?.additionalMounts ?? [];
+  if (additionalMounts.length > 0) {
+    sections.push(
+      [
+        'Host-side shared paths available to this Codex agent:',
+        ...additionalMounts.map(
+          (mount) =>
+            `- ${mount.hostPath} (${mount.readonly ? 'read-only' : 'read-write'})`,
+        ),
+      ].join('\n'),
+    );
+  }
+
+  sections.push(
+    [
+      'Cross-agent collaboration:',
+      '- You can inspect visible agent groups in /workspace/ipc/available_groups.json.',
+      `- Preferred bridge entrypoint: python3 ${groupBridgeScript} ...`,
+      `- If your current working directory is the project root, python3 ${path.join(process.cwd(), 'agent-bridge.py')} ... also works.`,
+      `- Underlying host bridge: python3 ${bridgeScript} ...`,
+      `- To list them, run: python3 ${groupBridgeScript} list --source-group ${group.folder}`,
+      `- To hand work to another registered agent in the same Discord conversation, run: python3 ${groupBridgeScript} handoff --source-group ${group.folder} --target-jid <jid> --text '<instruction>' --sender '${group.name}'`,
+      '- Use handoff when another agent should continue the task and reply in its own bot identity.',
+    ].join('\n'),
+  );
+
+  sections.push(`User request:\n${input.prompt}`);
+  return sections.join('\n\n---\n\n');
+}
+
+function parseCodexThreadId(stdout: string): string | undefined {
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        type?: string;
+        thread_id?: string;
+      };
+      if (parsed.type === 'thread.started' && parsed.thread_id) {
+        return parsed.thread_id;
+      }
+    } catch {
+      // Ignore non-JSON lines
+    }
+  }
+
+  return undefined;
+}
+
+function isCodexContextOverflow(stdout: string, stderr: string): boolean {
+  const combined = `${stdout}\n${stderr}`.toLowerCase();
+  return (
+    combined.includes("codex ran out of room in the model's context window") ||
+    combined.includes('context window')
+  );
 }
 
 function buildVolumeMounts(
@@ -184,6 +305,15 @@ function buildVolumeMounts(
     readonly: false,
   });
 
+  const scriptsDir = path.join(projectRoot, 'scripts');
+  if (fs.existsSync(scriptsDir)) {
+    mounts.push({
+      hostPath: scriptsDir,
+      containerPath: '/workspace/tools',
+      readonly: true,
+    });
+  }
+
   // Copy agent-runner source into a per-group writable location so agents
   // can customize it (add tools, change behavior) without affecting other
   // groups. Recompiled on container startup via entrypoint.sh.
@@ -224,6 +354,8 @@ function buildVolumeMounts(
 function buildContainerArgs(
   mounts: VolumeMount[],
   containerName: string,
+  group: RegisteredGroup,
+  claudeAuthSlot?: string,
 ): string[] {
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
 
@@ -231,20 +363,32 @@ function buildContainerArgs(
   args.push('-e', `TZ=${TIMEZONE}`);
 
   // Route API traffic through the credential proxy (containers never see real secrets)
+  const proxyPathPrefix = claudeAuthSlot
+    ? `/__slot/${encodeURIComponent(claudeAuthSlot)}`
+    : '';
   args.push(
     '-e',
-    `ANTHROPIC_BASE_URL=http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`,
+    `ANTHROPIC_BASE_URL=http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}${proxyPathPrefix}`,
+  );
+  args.push(
+    '-e',
+    `CREDENTIAL_PROXY_BASE_URL=http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}${proxyPathPrefix}`,
   );
 
   // Mirror the host's auth method with a placeholder value.
   // API key mode: SDK sends x-api-key, proxy replaces with real key.
   // OAuth mode:   SDK exchanges placeholder token for temp API key,
   //               proxy injects real OAuth token on that exchange request.
-  const authMode = detectAuthMode();
+  const authMode = detectAuthModeForSlot(claudeAuthSlot);
   if (authMode === 'api-key') {
     args.push('-e', 'ANTHROPIC_API_KEY=placeholder');
   } else {
     args.push('-e', 'CLAUDE_CODE_OAUTH_TOKEN=placeholder');
+  }
+
+  const model = getGroupModel(group);
+  if (model) {
+    args.push('-e', `NANOCLAW_MODEL=${model}`);
   }
 
   // Runtime-specific args for host gateway resolution
@@ -273,12 +417,230 @@ function buildContainerArgs(
   return args;
 }
 
+async function runCodexAgent(
+  group: RegisteredGroup,
+  input: ContainerInput,
+  onProcess: (proc: ChildProcess, containerName: string) => void,
+  onOutput?: (output: ContainerOutput) => Promise<void>,
+): Promise<ContainerOutput> {
+  const startTime = Date.now();
+  const groupDir = resolveGroupFolderPath(group.folder);
+  const logsDir = path.join(groupDir, 'logs');
+  fs.mkdirSync(groupDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  const safeName = group.folder.replace(/[^a-zA-Z0-9-]/g, '-');
+  const processName = `codex-${safeName}-${Date.now()}`;
+  const outputFile = path.join(logsDir, `${processName}.out.txt`);
+  const codexPrompt = buildCodexPrompt(group, input);
+  const model = getGroupModel(group) || 'gpt-5.4';
+  const sandboxMode = getCodexSandboxMode(group);
+
+  const globalDir = path.join(GROUPS_DIR, 'global');
+  const scriptsDir = path.join(process.cwd(), 'scripts');
+  const writableDirs = [
+    process.cwd(),
+    STORE_DIR,
+    resolveGroupIpcPath(group.folder),
+  ].filter(
+    (dir, index, arr) => fs.existsSync(dir) && arr.indexOf(dir) === index,
+  );
+  const args = ['-C', groupDir];
+  if (sandboxMode === 'danger-full-access') {
+    // Codex CLI v0.115.0 may still run read-only when passed `-s danger-full-access`.
+    // The explicit bypass flag reliably enables writable execution in this environment.
+    args.push('--dangerously-bypass-approvals-and-sandbox');
+  } else {
+    args.push('-a', 'never');
+    args.push('-s', sandboxMode);
+  }
+  for (const dir of writableDirs) {
+    args.push('--add-dir', dir);
+  }
+  if (fs.existsSync(globalDir)) {
+    args.push('--add-dir', globalDir);
+  }
+  if (fs.existsSync(scriptsDir)) {
+    args.push('--add-dir', scriptsDir);
+  }
+  args.push('exec');
+  if (input.sessionId) {
+    args.push(
+      'resume',
+      '--skip-git-repo-check',
+      '--json',
+      '-o',
+      outputFile,
+      '-m',
+      model,
+      input.sessionId,
+      codexPrompt,
+    );
+  } else {
+    args.push('--skip-git-repo-check', '--json', '-o', outputFile, '-m', model);
+
+    args.push(codexPrompt);
+  }
+
+  logger.info(
+    {
+      group: group.name,
+      processName,
+      provider: 'codex',
+      model,
+      sandboxMode,
+      isMain: input.isMain,
+    },
+    'Spawning Codex agent',
+  );
+
+  return new Promise((resolve) => {
+    const proc = spawn(getCodexBinary(), args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    });
+
+    onProcess(proc, processName);
+
+    let stdout = '';
+    let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let timedOut = false;
+
+    const configTimeout = group.containerConfig?.timeout || CONTAINER_TIMEOUT;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      logger.error({ group: group.name, processName }, 'Codex timeout');
+      proc.kill('SIGKILL');
+    }, configTimeout);
+
+    proc.stdout.on('data', (data) => {
+      const chunk = data.toString();
+      if (stdoutTruncated) return;
+      const remaining = CONTAINER_MAX_OUTPUT_SIZE - stdout.length;
+      if (chunk.length > remaining) {
+        stdout += chunk.slice(0, remaining);
+        stdoutTruncated = true;
+      } else {
+        stdout += chunk;
+      }
+    });
+
+    proc.stderr.on('data', (data) => {
+      const chunk = data.toString();
+      const lines = chunk.trim().split('\n');
+      for (const line of lines) {
+        if (line) logger.debug({ codex: group.folder }, line);
+      }
+      if (stderrTruncated) return;
+      const remaining = CONTAINER_MAX_OUTPUT_SIZE - stderr.length;
+      if (chunk.length > remaining) {
+        stderr += chunk.slice(0, remaining);
+        stderrTruncated = true;
+      } else {
+        stderr += chunk;
+      }
+    });
+
+    proc.on('close', (code) => {
+      clearTimeout(timeout);
+      const duration = Date.now() - startTime;
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const logFile = path.join(logsDir, `container-${timestamp}.log`);
+      const newSessionId = parseCodexThreadId(stdout) || input.sessionId;
+      const result = fs.existsSync(outputFile)
+        ? fs.readFileSync(outputFile, 'utf-8').trim() || null
+        : null;
+
+      const finalize = async () => {
+        fs.writeFileSync(
+          logFile,
+          [
+            `=== Codex Run Log ===`,
+            `Timestamp: ${new Date().toISOString()}`,
+            `Group: ${group.name}`,
+            `Provider: codex`,
+            `Model: ${model}`,
+            `Duration: ${duration}ms`,
+            `Exit Code: ${code}`,
+            `Timed Out: ${timedOut}`,
+            ``,
+            `=== Prompt Length ===`,
+            `${codexPrompt.length}`,
+            ``,
+            `=== Stderr ===`,
+            stderr,
+            ``,
+            `=== Stdout ===`,
+            stdout,
+            ``,
+            `=== Result ===`,
+            result || '',
+          ].join('\n'),
+        );
+
+        if (timedOut) {
+          resolve({
+            status: 'error',
+            result: null,
+            error: `Codex timed out after ${configTimeout}ms`,
+          });
+          return;
+        }
+
+        if (code !== 0) {
+          const combinedTail = `${stderr}\n${stdout}`.trim();
+          const errorText = isCodexContextOverflow(stdout, stderr)
+            ? 'Codex context window exceeded; start a new thread or clear earlier history before retrying.'
+            : combinedTail.slice(-400);
+          resolve({
+            status: 'error',
+            result: null,
+            error: `Codex exited with code ${code}: ${errorText}`,
+          });
+          return;
+        }
+
+        if (onOutput && result) {
+          await onOutput({
+            status: 'success',
+            result,
+            newSessionId,
+          });
+        }
+
+        resolve({
+          status: 'success',
+          result,
+          newSessionId,
+        });
+      };
+
+      void finalize();
+    });
+
+    proc.on('error', (err) => {
+      clearTimeout(timeout);
+      resolve({
+        status: 'error',
+        result: null,
+        error: `Codex spawn error: ${err.message}`,
+      });
+    });
+  });
+}
+
 export async function runContainerAgent(
   group: RegisteredGroup,
   input: ContainerInput,
   onProcess: (proc: ChildProcess, containerName: string) => void,
   onOutput?: (output: ContainerOutput) => Promise<void>,
 ): Promise<ContainerOutput> {
+  if (getGroupProvider(group) === 'codex') {
+    return runCodexAgent(group, input, onProcess, onOutput);
+  }
+
   const startTime = Date.now();
 
   const groupDir = resolveGroupFolderPath(group.folder);
@@ -287,7 +649,12 @@ export async function runContainerAgent(
   const mounts = buildVolumeMounts(group, input.isMain);
   const safeName = group.folder.replace(/[^a-zA-Z0-9-]/g, '-');
   const containerName = `nanoclaw-${safeName}-${Date.now()}`;
-  const containerArgs = buildContainerArgs(mounts, containerName);
+  const containerArgs = buildContainerArgs(
+    mounts,
+    containerName,
+    group,
+    input.claudeAuthSlot,
+  );
 
   logger.debug(
     {
@@ -698,8 +1065,11 @@ export function writeGroupsSnapshot(
   const groupIpcDir = resolveGroupIpcPath(groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
-  // Main sees all groups; others see nothing (they can't activate groups)
-  const visibleGroups = isMain ? groups : [];
+  // Main sees all groups. Non-main groups see registered groups so they can
+  // collaborate with sibling agents via IPC handoff.
+  const visibleGroups = isMain
+    ? groups
+    : groups.filter((group) => registeredJids.has(group.jid));
 
   const groupsFile = path.join(groupIpcDir, 'available_groups.json');
   fs.writeFileSync(

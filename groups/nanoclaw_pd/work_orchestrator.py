@@ -14,6 +14,7 @@ from runtime_paths import GROUP_DIR, PROJECT_DIR
 ROOT = PROJECT_DIR if (PROJECT_DIR / "data" / "ipc").exists() else GROUP_DIR.parents[1]
 IPC_BASE = ROOT / "data" / "ipc"
 MESSAGES_DB = ROOT / "store" / "messages.db"
+DISPATCH_TRACKER = IPC_BASE / "nanoclaw_pd" / "dispatch-tracker.json"
 BRIDGE = GROUP_DIR / "agent-bridge.py"
 DEFAULT_TIMEZONE = ZoneInfo("Asia/Seoul")
 
@@ -79,6 +80,7 @@ def status_event_hint(item: dict) -> str:
     return (
         "\n\nReporting requirements:\n"
         "- Immediately send an ack status event when work starts.\n"
+        "- The ack must explicitly say the work was received and include the first plan/approach in 1-2 lines.\n"
         "- Send a milestone status event when you hit a meaningful checkpoint.\n"
         "- Send a blocker status event if blocked.\n"
         "- Send a done status event when the artifact is ready.\n"
@@ -91,6 +93,9 @@ def status_event_hint(item: dict) -> str:
         "--summary '<short text>' "
         f"--artifact-path '{artifact_path}' "
         "--next-action '<short text>'\n"
+        "Ack summary format:\n"
+        "- received: <work item received>\n"
+        "- plan: <first step or immediate approach>\n"
     )
 
 
@@ -241,6 +246,8 @@ def dispatch_work_item(item: dict) -> dict:
             cmd.extend([flag, value])
 
     result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0:
+        remember_dispatch(item)
     return {
         "work_item_id": item["work_item_id"],
         "target_jid": item["target_jid"],
@@ -248,6 +255,27 @@ def dispatch_work_item(item: dict) -> dict:
         "stdout": result.stdout.strip(),
         "stderr": result.stderr.strip(),
     }
+
+
+def remember_dispatch(item: dict) -> None:
+    payload = {}
+    if DISPATCH_TRACKER.exists():
+        try:
+            payload = load_json(DISPATCH_TRACKER)
+        except Exception:
+            payload = {}
+
+    payload[item["work_item_id"]] = {
+        "work_item_id": item.get("work_item_id"),
+        "parent_request_id": item.get("parent_request_id"),
+        "target_jid": item.get("target_jid"),
+        "owner": item.get("owner"),
+        "artifact_path": item.get("artifact_path"),
+        "dispatched_at": datetime.now(DEFAULT_TIMEZONE).isoformat(),
+        "summary": "dispatched to worker, waiting for first status event",
+        "next_action": "wait for worker ack or milestone",
+    }
+    save_json(DISPATCH_TRACKER, payload)
 
 
 def cmd_fanout(args: argparse.Namespace) -> int:
@@ -340,6 +368,44 @@ def artifact_fallbacks(parent_request_id: str | None, work_item_prefix: str | No
     return results
 
 
+def dispatch_fallbacks(parent_request_id: str | None, work_item_prefix: str | None) -> list[dict]:
+    if not DISPATCH_TRACKER.exists():
+        return []
+
+    try:
+        tracked = load_json(DISPATCH_TRACKER)
+    except Exception:
+        return []
+
+    results = []
+    for item in tracked.values():
+        work_item_id = item.get("work_item_id")
+        if parent_request_id:
+            matches_parent = item.get("parent_request_id") == parent_request_id
+            matches_prefix = bool(work_item_id and str(work_item_id).startswith(f"{parent_request_id}-"))
+            if not matches_parent and not matches_prefix:
+                continue
+        if work_item_prefix and (not work_item_id or not str(work_item_id).startswith(work_item_prefix)):
+            continue
+
+        results.append(
+            {
+                "group": "dispatch_fallback",
+                "work_item_id": work_item_id,
+                "state": "dispatched_waiting_ack",
+                "summary": item.get("summary"),
+                "artifact_path": item.get("artifact_path"),
+                "artifact_exists": artifact_exists(item.get("artifact_path")),
+                "blocker": None,
+                "next_action": item.get("next_action"),
+                "recorded_at": item.get("dispatched_at"),
+                "age_minutes": age_minutes(item.get("dispatched_at")),
+                "stale": stale_flag("ack", age_minutes(item.get("dispatched_at"))),
+            }
+        )
+    return results
+
+
 def artifact_exists(path: str | None) -> bool | None:
     if not path:
         return None
@@ -401,7 +467,11 @@ def schedule_alerts() -> list[dict]:
         overdue = bool(next_run and next_run <= now)
         long_stale = bool(last_run and (now - last_run).total_seconds() >= 12 * 3600)
         never_ran = last_run is None
-        if overdue or long_stale or never_ran:
+        missing_next_run = next_run is None
+
+        # Do not alert on future schedules that simply have not fired yet.
+        should_alert = overdue or long_stale or (never_ran and missing_next_run)
+        if should_alert:
             alerts.append(
                 {
                     "id": row["id"],
@@ -455,7 +525,12 @@ def cmd_summary(args: argparse.Namespace) -> int:
             )
 
     if parent_request_id or work_item_prefix:
+        known_work_items = {item.get("work_item_id") for item in results if item.get("work_item_id")}
         known_artifacts = {item.get("artifact_path") for item in results if item.get("artifact_path")}
+        for fallback in dispatch_fallbacks(parent_request_id, work_item_prefix):
+            if fallback["work_item_id"] in known_work_items:
+                continue
+            results.append(fallback)
         for fallback in artifact_fallbacks(parent_request_id, work_item_prefix):
             if fallback["artifact_path"] in known_artifacts:
                 continue

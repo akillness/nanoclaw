@@ -27,6 +27,7 @@ describe('GroupQueue', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.clearAllMocks();
     queue = new GroupQueue();
   });
 
@@ -98,9 +99,9 @@ describe('GroupQueue', () => {
     expect(processMessages).toHaveBeenCalledTimes(3);
   });
 
-  // --- Tasks prioritized over messages ---
+  // --- Messages prioritized over tasks ---
 
-  it('drains tasks before messages for same group', async () => {
+  it('drains messages before tasks for same group', async () => {
     const executionOrder: string[] = [];
     let resolveFirst: () => void;
 
@@ -132,10 +133,96 @@ describe('GroupQueue', () => {
     resolveFirst!();
     await vi.advanceTimersByTimeAsync(10);
 
-    // Task should have run before the second message check
+    // Message check should run before the queued task
     expect(executionOrder[0]).toBe('messages'); // first call
-    expect(executionOrder[1]).toBe('task'); // task runs first in drain
-    // Messages would run after task completes
+    expect(executionOrder[1]).toBe('messages'); // second message run first in drain
+  });
+
+  it('allows task queue and message queue to run independently for one logical group', async () => {
+    const processed: string[] = [];
+    const release: Array<() => void> = [];
+
+    const processMessages = vi.fn(async (groupJid: string) => {
+      processed.push(`message:${groupJid}`);
+      await new Promise<void>((resolve) => release.push(resolve));
+      return true;
+    });
+
+    queue.setProcessMessagesFn(processMessages);
+
+    const taskFn = vi.fn(async () => {
+      processed.push('task:__task__:nanoclaw_pd');
+      await new Promise<void>((resolve) => release.push(resolve));
+    });
+
+    queue.enqueueTaskOnQueue('__task__:nanoclaw_pd', 'task-1', taskFn);
+    queue.enqueueMessageCheck('dc:1483454454350221472::nanoclaw_pd');
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(taskFn).toHaveBeenCalledTimes(1);
+    expect(processMessages).toHaveBeenCalledTimes(1);
+    expect(processed).toContain('task:__task__:nanoclaw_pd');
+    expect(processed).toContain('message:dc:1483454454350221472::nanoclaw_pd');
+
+    release.forEach((resolve) => resolve());
+    await vi.advanceTimersByTimeAsync(10);
+  });
+
+  it('preempts a long-running message container instead of piping more input into it', async () => {
+    const processMessages = vi.fn(async () => {
+      await new Promise<void>(() => {});
+      return true;
+    });
+    queue.setProcessMessagesFn(processMessages);
+
+    queue.enqueueMessageCheck('group1@g.us');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fakeProc = { pid: 12345 } as any;
+    queue.registerProcess(
+      'group1@g.us',
+      fakeProc,
+      'container-1',
+      'nanoclaw_pd',
+    );
+
+    await vi.advanceTimersByTimeAsync(120_001);
+
+    const sendResult = queue.sendMessage('group1@g.us', 'new work');
+
+    expect(sendResult).toBe(false);
+  });
+
+  it('hard-stops a stale long-running message container', async () => {
+    const processMessages = vi.fn(async () => {
+      await new Promise<void>(() => {});
+      return true;
+    });
+    queue.setProcessMessagesFn(processMessages);
+
+    queue.enqueueMessageCheck('group-hard-timeout@g.us');
+    await vi.advanceTimersByTimeAsync(10);
+
+    const fakeProc = {
+      pid: 54321,
+      killed: false,
+      kill: vi.fn((signal?: string) => {
+        if (signal === 'SIGTERM' || signal === 'SIGKILL') {
+          fakeProc.killed = true;
+        }
+        return true;
+      }),
+    } as any;
+    queue.registerProcess(
+      'group-hard-timeout@g.us',
+      fakeProc,
+      'container-hard-timeout',
+      'nanoclaw_ai',
+    );
+
+    await vi.advanceTimersByTimeAsync(15 * 60_000 + 10);
+
+    expect(fakeProc.kill).toHaveBeenCalledWith('SIGTERM');
   });
 
   // --- Retry with backoff on failure ---
@@ -280,7 +367,7 @@ describe('GroupQueue', () => {
 
   // --- Idle preemption ---
 
-  it('does NOT preempt active container when not idle', async () => {
+  it('does NOT preempt active container before the long-running threshold', async () => {
     const fs = await import('fs');
     let resolveProcess: () => void;
 
@@ -305,7 +392,9 @@ describe('GroupQueue', () => {
       'test-group',
     );
 
-    // Enqueue a task while container is active but NOT idle
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    // Enqueue a task while container is active but still below the long-running threshold
     const taskFn = vi.fn(async () => {});
     queue.enqueueTask('group1@g.us', 'task-1', taskFn);
 

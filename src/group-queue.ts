@@ -13,12 +13,15 @@ interface QueuedTask {
 
 const MAX_RETRIES = 5;
 const BASE_RETRY_MS = 5000;
+const LONG_RUNNING_MESSAGE_CONTAINER_MS = 120_000;
+const HARD_MESSAGE_CONTAINER_TIMEOUT_MS = 5 * 60_000;
 
 interface GroupState {
   active: boolean;
   idleWaiting: boolean;
   isTaskContainer: boolean;
   runningTaskId: string | null;
+  activeStartedAt: number | null;
   pendingMessages: boolean;
   pendingTasks: QueuedTask[];
   process: ChildProcess | null;
@@ -43,6 +46,7 @@ export class GroupQueue {
         idleWaiting: false,
         isTaskContainer: false,
         runningTaskId: null,
+        activeStartedAt: null,
         pendingMessages: false,
         pendingTasks: [],
         process: null,
@@ -129,6 +133,14 @@ export class GroupQueue {
     );
   }
 
+  enqueueTaskOnQueue(
+    queueKey: string,
+    taskId: string,
+    fn: () => Promise<void>,
+  ): void {
+    this.enqueueTask(queueKey, taskId, fn);
+  }
+
   registerProcess(
     groupJid: string,
     proc: ChildProcess,
@@ -161,6 +173,20 @@ export class GroupQueue {
     const state = this.getGroup(groupJid);
     if (!state.active || !state.groupFolder || state.isTaskContainer)
       return false;
+
+    if (state.pendingMessages) return false;
+
+    const activeDurationMs =
+      state.activeStartedAt != null ? Date.now() - state.activeStartedAt : 0;
+    if (activeDurationMs >= LONG_RUNNING_MESSAGE_CONTAINER_MS) {
+      state.pendingMessages = true;
+      this.closeStdin(groupJid);
+      logger.info(
+        { groupJid, activeDurationMs },
+        'Preempting long-running message container to keep chat responsive',
+      );
+      return false;
+    }
     state.idleWaiting = false; // Agent is about to receive work, no longer idle
 
     const inputDir = path.join(DATA_DIR, 'ipc', state.groupFolder, 'input');
@@ -202,7 +228,30 @@ export class GroupQueue {
     state.idleWaiting = false;
     state.isTaskContainer = false;
     state.pendingMessages = false;
+    state.activeStartedAt = Date.now();
     this.activeCount++;
+    const hardTimeout = setTimeout(() => {
+      if (!state.active || state.isTaskContainer) return;
+
+      logger.warn(
+        {
+          groupJid,
+          activeDurationMs: Date.now() - (state.activeStartedAt ?? Date.now()),
+        },
+        'Hard-stopping long-running message container',
+      );
+
+      this.closeStdin(groupJid);
+
+      if (state.process && !state.process.killed) {
+        state.process.kill('SIGTERM');
+        setTimeout(() => {
+          if (state.process && !state.process.killed) {
+            state.process.kill('SIGKILL');
+          }
+        }, 5000);
+      }
+    }, HARD_MESSAGE_CONTAINER_TIMEOUT_MS);
 
     logger.debug(
       { groupJid, reason, activeCount: this.activeCount },
@@ -222,10 +271,12 @@ export class GroupQueue {
       logger.error({ groupJid, err }, 'Error processing messages for group');
       this.scheduleRetry(groupJid, state);
     } finally {
+      clearTimeout(hardTimeout);
       state.active = false;
       state.process = null;
       state.containerName = null;
       state.groupFolder = null;
+      state.activeStartedAt = null;
       this.activeCount--;
       this.drainGroup(groupJid);
     }
@@ -237,6 +288,7 @@ export class GroupQueue {
     state.idleWaiting = false;
     state.isTaskContainer = true;
     state.runningTaskId = task.id;
+    state.activeStartedAt = Date.now();
     this.activeCount++;
 
     logger.debug(
@@ -255,6 +307,7 @@ export class GroupQueue {
       state.process = null;
       state.containerName = null;
       state.groupFolder = null;
+      state.activeStartedAt = null;
       this.activeCount--;
       this.drainGroup(groupJid);
     }
@@ -288,24 +341,23 @@ export class GroupQueue {
 
     const state = this.getGroup(groupJid);
 
-    // Tasks first (they won't be re-discovered from SQLite like messages)
+    if (state.pendingMessages) {
+      this.runForGroup(groupJid, 'drain').catch((err) =>
+        logger.error(
+          { groupJid, err },
+          'Unhandled error in runForGroup (drain)',
+        ),
+      );
+      return;
+    }
+
+    // Tasks after messages so user-facing responsiveness wins over automation
     if (state.pendingTasks.length > 0) {
       const task = state.pendingTasks.shift()!;
       this.runTask(groupJid, task).catch((err) =>
         logger.error(
           { groupJid, taskId: task.id, err },
           'Unhandled error in runTask (drain)',
-        ),
-      );
-      return;
-    }
-
-    // Then pending messages
-    if (state.pendingMessages) {
-      this.runForGroup(groupJid, 'drain').catch((err) =>
-        logger.error(
-          { groupJid, err },
-          'Unhandled error in runForGroup (drain)',
         ),
       );
       return;
@@ -323,20 +375,20 @@ export class GroupQueue {
       const nextJid = this.waitingGroups.shift()!;
       const state = this.getGroup(nextJid);
 
-      // Prioritize tasks over messages
-      if (state.pendingTasks.length > 0) {
+      // Prioritize user-facing messages over scheduled tasks
+      if (state.pendingMessages) {
+        this.runForGroup(nextJid, 'drain').catch((err) =>
+          logger.error(
+            { groupJid: nextJid, err },
+            'Unhandled error in runForGroup (waiting)',
+          ),
+        );
+      } else if (state.pendingTasks.length > 0) {
         const task = state.pendingTasks.shift()!;
         this.runTask(nextJid, task).catch((err) =>
           logger.error(
             { groupJid: nextJid, taskId: task.id, err },
             'Unhandled error in runTask (waiting)',
-          ),
-        );
-      } else if (state.pendingMessages) {
-        this.runForGroup(nextJid, 'drain').catch((err) =>
-          logger.error(
-            { groupJid: nextJid, err },
-            'Unhandled error in runForGroup (waiting)',
           ),
         );
       }
@@ -346,20 +398,30 @@ export class GroupQueue {
 
   async shutdown(_gracePeriodMs: number): Promise<void> {
     this.shuttingDown = true;
-
-    // Count active containers but don't kill them — they'll finish on their own
-    // via idle timeout or container timeout. The --rm flag cleans them up on exit.
-    // This prevents WhatsApp reconnection restarts from killing working agents.
     const activeContainers: string[] = [];
     for (const [jid, state] of this.groups) {
-      if (state.process && !state.process.killed && state.containerName) {
+      if (!state.process || state.process.killed) continue;
+
+      if (state.containerName) {
         activeContainers.push(state.containerName);
+      }
+
+      this.closeStdin(jid);
+      state.process.kill('SIGTERM');
+    }
+
+    if (activeContainers.length > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      for (const state of this.groups.values()) {
+        if (state.process && !state.process.killed) {
+          state.process.kill('SIGKILL');
+        }
       }
     }
 
     logger.info(
-      { activeCount: this.activeCount, detachedContainers: activeContainers },
-      'GroupQueue shutting down (containers detached, not killed)',
+      { activeCount: this.activeCount, terminatedContainers: activeContainers },
+      'GroupQueue shutting down (active containers terminated)',
     );
   }
 }

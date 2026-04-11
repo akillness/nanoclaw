@@ -30,6 +30,13 @@ export interface AllowedRoot {
 export interface ContainerConfig {
   additionalMounts?: AdditionalMount[];
   timeout?: number; // Default: 300000 (5 minutes)
+  provider?: 'claude' | 'codex';
+  model?: string;
+  fallbackProvider?: 'claude' | 'codex';
+  fallbackModel?: string;
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  claudeAuthSlots?: string[];
+  claudeAuthStrategy?: 'sticky-failover';
 }
 
 export interface RegisteredGroup {
@@ -83,6 +90,8 @@ export interface Channel {
   name: string;
   connect(): Promise<void>;
   sendMessage(jid: string, text: string): Promise<void>;
+  upsertStatusMessage?(jid: string, key: string, text: string): Promise<void>;
+  finalizeStatusMessage?(jid: string, key: string, text: string): Promise<void>;
   isConnected(): boolean;
   ownsJid(jid: string): boolean;
   disconnect(): Promise<void>;
