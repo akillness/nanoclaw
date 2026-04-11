@@ -106,7 +106,6 @@ export interface SchedulerDependencies {
   sendMessage: (jid: string, text: string) => Promise<void>;
 }
 
-
 async function runTask(
   task: ScheduledTask,
   deps: SchedulerDependencies,
@@ -321,13 +320,17 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
           }
         }
 
-        deps.queue.enqueueTask(currentTask.chat_jid, currentTask.id, async () => {
-          try {
-            await runTask(currentTask, deps);
-          } finally {
-            inFlightTaskIds.delete(currentTask.id);
-          }
-        });
+        deps.queue.enqueueTask(
+          currentTask.chat_jid,
+          currentTask.id,
+          async () => {
+            try {
+              await runTask(currentTask, deps);
+            } finally {
+              inFlightTaskIds.delete(currentTask.id);
+            }
+          },
+        );
       }
     } catch (err) {
       logger.error({ err }, 'Error in scheduler loop');
