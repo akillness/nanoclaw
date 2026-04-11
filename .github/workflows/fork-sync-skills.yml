@@ -25,28 +25,42 @@ jobs:
     if: github.repository != 'qwibitai/nanoclaw'
     runs-on: ubuntu-latest
     steps:
+      - name: Check GitHub App secrets
+        id: app-secrets
+        run: |
+          if [ -n "${{ secrets.APP_ID }}" ] && [ -n "${{ secrets.APP_PRIVATE_KEY }}" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/create-github-app-token@v1
+        if: steps.app-secrets.outputs.available == 'true'
         id: app-token
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - uses: actions/checkout@v4
+        if: steps.app-secrets.outputs.available == 'true'
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
 
       - uses: actions/setup-node@v4
+        if: steps.app-secrets.outputs.available == 'true'
         with:
           node-version: 20
           cache: npm
 
       - name: Configure git
+        if: steps.app-secrets.outputs.available == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Sync with upstream main
+        if: steps.app-secrets.outputs.available == 'true'
         id: sync
         run: |
           # Add upstream remote
@@ -91,6 +105,7 @@ jobs:
           echo "synced=true" >> "$GITHUB_OUTPUT"
 
       - name: Merge main into skill branches
+        if: steps.app-secrets.outputs.available == 'true'
         id: merge
         run: |
           # Re-fetch to pick up any changes pushed since job start
@@ -158,7 +173,7 @@ jobs:
           echo "succeeded=$SUCCEEDED" >> "$GITHUB_OUTPUT"
 
       - name: Open issue for upstream sync failure
-        if: steps.sync.outputs.sync_failed == 'true'
+        if: steps.app-secrets.outputs.available == 'true' && steps.sync.outputs.sync_failed == 'true'
         uses: actions/github-script@v7
         with:
           script: |
@@ -184,7 +199,7 @@ jobs:
             });
 
       - name: Open issue for failed skill merges
-        if: steps.merge.outputs.failed != ''
+        if: steps.app-secrets.outputs.available == 'true' && steps.merge.outputs.failed != ''
         uses: actions/github-script@v7
         with:
           script: |
