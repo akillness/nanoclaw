@@ -21,6 +21,8 @@ import { resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
 import { RegisteredGroup, ScheduledTask } from './types.js';
 
+const inFlightTaskIds = new Set<string>();
+
 /**
  * Compute the next run time for a recurring task, anchored to the
  * task's scheduled time rather than Date.now() to prevent cumulative
@@ -60,6 +62,35 @@ export function computeNextRun(task: ScheduledTask): string | null {
   }
 
   return null;
+}
+
+export function normalizeRecurringTaskSchedules(): {
+  normalized: number;
+  pausedLegacyOnce: number;
+} {
+  const now = Date.now();
+  let pausedLegacyOnce = 0;
+
+  for (const task of getAllTasks()) {
+    if (task.status !== 'active' || !task.next_run) continue;
+
+    const nextRunTime = new Date(task.next_run).getTime();
+    if (!Number.isFinite(nextRunTime) || nextRunTime > now) continue;
+
+    if (task.schedule_type === 'once') {
+      if (now - nextRunTime > 6 * 60 * 60 * 1000) {
+        updateTask(task.id, { status: 'paused' });
+        pausedLegacyOnce += 1;
+      }
+    }
+  }
+
+  // Intentionally do NOT advance overdue recurring tasks here.
+  // If we rewrite cron/interval next_run before the main loop claims them,
+  // they silently skip execution after downtime or scheduler lag.
+  // The scheduler loop should enqueue the due run first, then reserve the
+  // following slot once the task is claimed.
+  return { normalized: 0, pausedLegacyOnce };
 }
 
 export interface SchedulerDependencies {
@@ -247,10 +278,27 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
   }
   schedulerRunning = true;
   logger.info('Scheduler loop started');
+  const normalization = normalizeRecurringTaskSchedules();
+  if (normalization.normalized > 0 || normalization.pausedLegacyOnce > 0) {
+    logger.info(normalization, 'Normalized scheduled task state on startup');
+  }
 
   const loop = async () => {
     try {
-      const dueTasks = getDueTasks();
+      const loopNormalization = normalizeRecurringTaskSchedules();
+      if (
+        loopNormalization.normalized > 0 ||
+        loopNormalization.pausedLegacyOnce > 0
+      ) {
+        logger.info(
+          loopNormalization,
+          'Normalized scheduled task state in scheduler loop',
+        );
+      }
+
+      const dueTasks = getDueTasks().filter(
+        (task) => !inFlightTaskIds.has(task.id),
+      );
       if (dueTasks.length > 0) {
         logger.info({ count: dueTasks.length }, 'Found due tasks');
       }
@@ -262,8 +310,26 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
           continue;
         }
 
-        deps.queue.enqueueTask(currentTask.chat_jid, currentTask.id, () =>
-          runTask(currentTask, deps),
+        inFlightTaskIds.add(currentTask.id);
+
+        if (currentTask.schedule_type !== 'once' && currentTask.next_run) {
+          const reservedNextRun = computeNextRun(currentTask);
+          if (reservedNextRun && reservedNextRun !== currentTask.next_run) {
+            updateTask(currentTask.id, { next_run: reservedNextRun });
+            currentTask.next_run = reservedNextRun;
+          }
+        }
+
+        deps.queue.enqueueTask(
+          currentTask.chat_jid,
+          currentTask.id,
+          async () => {
+            try {
+              await runTask(currentTask, deps);
+            } finally {
+              inFlightTaskIds.delete(currentTask.id);
+            }
+          },
         );
       }
     } catch (err) {

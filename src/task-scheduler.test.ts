@@ -4,6 +4,7 @@ import { _initTestDatabase, createTask, getTaskById } from './db.js';
 import {
   _resetSchedulerLoopForTests,
   computeNextRun,
+  normalizeRecurringTaskSchedules,
   startSchedulerLoop,
 } from './task-scheduler.js';
 
@@ -125,5 +126,117 @@ describe('task scheduler', () => {
     const offset =
       (new Date(nextRun!).getTime() - new Date(scheduledTime).getTime()) % ms;
     expect(offset).toBe(0);
+  });
+
+  it('does not skip overdue recurring tasks during normalization', () => {
+    createTask({
+      id: 'stale-cron',
+      group_folder: 'test',
+      chat_jid: 'test@g.us',
+      prompt: 'test',
+      schedule_type: 'cron',
+      schedule_value: '*/10 * * * *',
+      context_mode: 'isolated',
+      next_run: '2026-03-21T00:00:00.000Z',
+      status: 'active',
+      created_at: '2026-03-21T00:00:00.000Z',
+    });
+
+    const originalNextRun = getTaskById('stale-cron')!.next_run;
+    const result = normalizeRecurringTaskSchedules();
+
+    expect(result.normalized).toBe(0);
+    expect(getTaskById('stale-cron')!.next_run).toBe(originalNextRun);
+    expect(getTaskById('stale-cron')!.status).toBe('active');
+  });
+
+  it('enqueues overdue cron tasks instead of normalizing them away', async () => {
+    createTask({
+      id: 'overdue-cron',
+      group_folder: 'nanoclaw_pd',
+      chat_jid: 'dc:test::nanoclaw_pd',
+      prompt: 'run overdue cron',
+      schedule_type: 'cron',
+      schedule_value: '*/10 * * * *',
+      context_mode: 'isolated',
+      next_run: new Date(Date.now() - 60_000).toISOString(),
+      status: 'active',
+      created_at: '2026-03-21T00:00:00.000Z',
+    });
+
+    const queue = {
+      enqueueTask: vi.fn(
+        (_groupJid: string, _taskId: string, _fn: () => Promise<void>) => {},
+      ),
+      closeStdin: vi.fn(),
+      notifyIdle: vi.fn(),
+    } as any;
+
+    startSchedulerLoop({
+      registeredGroups: () => ({
+        'dc:test::nanoclaw_pd': {
+          name: 'PD',
+          folder: 'nanoclaw_pd',
+          trigger: '@nanoclaw_pd',
+          added_at: '2026-03-21T00:00:00.000Z',
+        },
+      }),
+      getSessions: () => ({}),
+      queue,
+      onProcess: () => {},
+      sendMessage: async () => {},
+    });
+
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(queue.enqueueTask).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueTask.mock.calls[0][1]).toBe('overdue-cron');
+    expect(
+      new Date(getTaskById('overdue-cron')!.next_run!).getTime(),
+    ).toBeGreaterThan(Date.now());
+  });
+
+  it('does not repeatedly enqueue a recurring task while it is already in flight', async () => {
+    createTask({
+      id: 'once-in-flight',
+      group_folder: 'nanoclaw_pd',
+      chat_jid: 'dc:test::nanoclaw_pd',
+      prompt: 'run',
+      schedule_type: 'once',
+      schedule_value: '2026-03-21T00:00:00.000Z',
+      context_mode: 'isolated',
+      next_run: new Date(Date.now() - 1_000).toISOString(),
+      status: 'active',
+      created_at: '2026-03-21T00:00:00.000Z',
+    });
+
+    const queue = {
+      enqueueTask: vi.fn(
+        (_groupJid: string, _taskId: string, _fn: () => Promise<void>) => {},
+      ),
+      closeStdin: vi.fn(),
+      notifyIdle: vi.fn(),
+    } as any;
+
+    startSchedulerLoop({
+      registeredGroups: () => ({
+        'dc:test::nanoclaw_pd': {
+          name: 'PD',
+          folder: 'nanoclaw_pd',
+          trigger: '@nanoclaw_pd',
+          added_at: '2026-03-21T00:00:00.000Z',
+        },
+      }),
+      getSessions: () => ({}),
+      queue,
+      onProcess: () => {},
+      sendMessage: async () => {},
+    });
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(queue.enqueueTask).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(queue.enqueueTask).toHaveBeenCalledTimes(1);
   });
 });
