@@ -42,7 +42,7 @@ describe('task scheduler', () => {
     startSchedulerLoop({
       registeredGroups: () => ({}),
       getSessions: () => ({}),
-      queue: { enqueueTask, enqueueTaskOnQueue: enqueueTask } as any,
+      queue: { enqueueTask } as any,
       onProcess: () => {},
       sendMessage: async () => {},
     });
@@ -165,7 +165,7 @@ describe('task scheduler', () => {
     });
 
     const queue = {
-      enqueueTaskOnQueue: vi.fn(
+      enqueueTask: vi.fn(
         (_groupJid: string, _taskId: string, _fn: () => Promise<void>) => {},
       ),
       closeStdin: vi.fn(),
@@ -189,8 +189,8 @@ describe('task scheduler', () => {
 
     await vi.advanceTimersByTimeAsync(10);
 
-    expect(queue.enqueueTaskOnQueue).toHaveBeenCalledTimes(1);
-    expect(queue.enqueueTaskOnQueue.mock.calls[0][1]).toBe('overdue-cron');
+    expect(queue.enqueueTask).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueTask.mock.calls[0][1]).toBe('overdue-cron');
     expect(
       new Date(getTaskById('overdue-cron')!.next_run!).getTime(),
     ).toBeGreaterThan(Date.now());
@@ -211,7 +211,7 @@ describe('task scheduler', () => {
     });
 
     const queue = {
-      enqueueTaskOnQueue: vi.fn(
+      enqueueTask: vi.fn(
         (_groupJid: string, _taskId: string, _fn: () => Promise<void>) => {},
       ),
       closeStdin: vi.fn(),
@@ -234,9 +234,9 @@ describe('task scheduler', () => {
     });
 
     await vi.advanceTimersByTimeAsync(10);
-    expect(queue.enqueueTaskOnQueue).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueTask).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(queue.enqueueTaskOnQueue).toHaveBeenCalledTimes(1);
+    expect(queue.enqueueTask).toHaveBeenCalledTimes(1);
   });
 });
